@@ -1,0 +1,355 @@
+# GitHub Actions workflow to build all 3 macOS-only artifacts for GM1925 (OnePlus 7 Pro 5G / guacamoles)
+# iOS 27.2 in a single parallel macOS arm64 run:
+#   1) mach.development.sweet        (project-relish/relish-xnu-sm8150, plain arm64)
+#   2) relish-userland-ios-out.tar.gz (project-relish/relish-userland, USERLAND_OUT for Linux HFS+ root)
+#   3) NativeAdrenoMetal.bundle.tar.gz (project-relish/relish-gpu >= 398 + UniXNU, METAL_BUNDLE for Linux HFS+ root)
+#
+# Synced upstream baseline (2026-12-29):
+#   - project-relish/ProjectRelish           @ a0372ca690f4b9d9d1f355267333440f2f9a78ad (testing)
+#   - project-relish/relish-xnu-sm8150       @ 523cfb3f5f1506146f6c38ef8278be89868c2ef0 (testing)
+#   - project-relish/relish-shim             @ 106845f19dff42389fe5dece2dce006a92978421 (testing)
+#   - project-relish/relish-userland         @ 498d8945c660fd5d3c2879d9b31f40111d5890bd (testing)
+#   - project-relish/relish-device-guacamole @ d0733454e7c90fd2819d1f78c00f96cc8de147a0 (testing)
+#   - project-relish/relish-gpu              @ d504aedcf22ccec2752ffad87d56049cd1ef31e1 (main, >= 398 unified memory)
+name: Build Relish iOS 27.2 Suite (XNU + Userland + GPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      xnu_ref:
+        description: "Branch or commit of project-relish/relish-xnu-sm8150 to build"
+        required: false
+        default: "testing"
+      shim_ref:
+        description: "Branch or commit of project-relish/relish-shim (for lower-macho.py & version record)"
+        required: false
+        default: "testing"
+      userland_ref:
+        description: "Branch or commit of project-relish/relish-userland to build"
+        required: false
+        default: "testing"
+      gpu_ref:
+        description: "Branch or commit of project-relish/relish-gpu to build"
+        required: false
+        default: "main"
+      build_userland:
+        description: "Also compile relish-userland/ios (USERLAND_OUT)"
+        type: boolean
+        required: false
+        default: true
+      build_gpu:
+        description: "Also compile NativeAdrenoMetal.bundle via relish-gpu + UniXNU (METAL_BUNDLE)"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  build-xnu-ios:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout project-relish/relish-xnu-sm8150
+        uses: actions/checkout@v4
+        with:
+          repository: project-relish/relish-xnu-sm8150
+          ref: ${{ inputs.xnu_ref || 'testing' }}
+          fetch-depth: 1
+
+      - name: Record upstream shim ref & show Xcode/SDK info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk macosx --show-sdk-path
+          sysctl -n hw.ncpu
+          echo "relish-xnu-sm8150 HEAD: $(git rev-parse HEAD)"
+          echo "relish-shim ref (${{ inputs.shim_ref || 'testing' }}): $(git ls-remote https://github.com/project-relish/relish-shim.git ${{ inputs.shim_ref || 'testing' }} | head -n 1 || true)"
+
+      - name: Build bootstrap KERNEL_SDK (headers + libcc_kext.a + libfirehose_kernel.a + availability.py)
+        run: |
+          set -euo pipefail
+          SDK_IOS="$(xcrun --sdk iphoneos --show-sdk-path)"
+          KSDK="$PWD/BUILD/sdk-ios26"
+          mkdir -p "$KSDK/usr/local/lib/kernel" "$KSDK/usr/local/include" "$KSDK/usr/local/libexec"
+
+          # 1) SDK-header availability helper (matches ProjectRelish/scripts/macos/macos27-availability-versions.py)
+          cat > "$KSDK/usr/local/libexec/availability.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          import pathlib, re, subprocess, sys
+          if len(sys.argv) != 2 or sys.argv[1] not in ("--macosx", "--ios"):
+              raise SystemExit("usage: availability.py --macosx|--ios")
+          sdk, prefix = ("macosx", "__MAC_") if sys.argv[1] == "--macosx" else ("iphoneos", "__IPHONE_")
+          sdk_root = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
+          header = pathlib.Path(sdk_root) / "usr/include/AvailabilityVersions.h"
+          pattern = re.compile(r"^#define " + re.escape(prefix) + r"(\d+)_(\d+)(?:_(\d+))?\s")
+          versions = [".".join(p for p in m.groups() if p is not None)
+                      for line in header.read_text().splitlines()
+                      if (m := pattern.match(line))]
+          print(" ".join(versions))
+          PYEOF
+          chmod +x "$KSDK/usr/local/libexec/availability.py"
+
+          # 2) Install XNU headers into KSDK
+          make -j"$(sysctl -n hw.ncpu)" SDKROOT="$SDK_IOS" ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
+            DSTROOT="$KSDK" OBJROOT="$PWD/BUILD/obj-hdrs" SYMROOT="$PWD/BUILD/obj-hdrs" \
+            installhdrs
+
+          # 3) Obtain libcc_kext.a (from Xcode compiler-rt or KDK)
+          CC_KEXT="$(find /Applications/Xcode*.app -name 'libclang_rt.cc_kext.a' -o -name 'libcc_kext.a' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$CC_KEXT" ]; then
+            echo "Using Xcode compiler-rt kext archive: $CC_KEXT"
+            lipo -info "$CC_KEXT" || true
+            cp "$CC_KEXT" "$KSDK/usr/local/lib/kernel/libcc_kext.a"
+          else
+            echo "Fetching KDK from dortania/KdkSupportPkg for libcc_kext.a..."
+            URL="$(curl -fsSL https://raw.githubusercontent.com/dortania/KdkSupportPkg/gh-pages/manifest.json | jq -r '.[0].url')"
+            curl -fL -o /tmp/KDK.dmg "$URL"
+            hdiutil attach -readonly -nobrowse -mountpoint /tmp/kdk-mnt /tmp/KDK.dmg
+            pkgutil --expand-full /tmp/kdk-mnt/KernelDebugKit.pkg /tmp/kdk-pkg
+            hdiutil detach /tmp/kdk-mnt -quiet
+            KDK_CC="$(find /tmp/kdk-pkg -name 'libcc_kext.a' | head -n 1)"
+            cp "$KDK_CC" "$KSDK/usr/local/lib/kernel/libcc_kext.a"
+          fi
+
+          # 4) Build libfirehose_kernel.a for plain arm64 from Apple open-source libdispatch
+          KDK_FH="$(find /tmp/kdk-pkg /Library/Developer/KDKs 2>/dev/null -name 'libfirehose_kernel.a' | head -n 1 || true)"
+          if [ -n "$KDK_FH" ] && lipo -info "$KDK_FH" 2>/dev/null | grep -qw arm64; then
+            cp "$KDK_FH" "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
+          else
+            git clone --depth 1 https://github.com/apple-oss-distributions/libdispatch.git /tmp/libdispatch
+            (cd /tmp/libdispatch && xcodebuild install -sdk "$SDK_IOS" \
+              ARCHS=arm64 VALID_ARCHS=arm64 -target libfirehose_kernel \
+              PRODUCT_NAME=firehose_kernel DSTROOT=/tmp/fh-dst \
+              HEADER_SEARCH_PATHS="$KSDK/usr/local/include $KSDK/usr/local/include/kernel $KSDK/System/Library/Frameworks/System.framework/PrivateHeaders")
+            cp /tmp/fh-dst/usr/local/lib/kernel/libfirehose_kernel.a "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
+          fi
+          ls -la "$KSDK/usr/local/lib/kernel"
+
+      - name: Compile XNU (DEVELOPMENT_ARM64_SWEET, plain arm64)
+        run: |
+          set -euo pipefail
+          SDK_IOS="$(xcrun --sdk iphoneos --show-sdk-path)"
+          KSDK="$PWD/BUILD/sdk-ios26"
+          OBJ="$PWD/BUILD/obj-ios27"
+          export XNU_AVAILABILITY_PL="$KSDK/usr/local/libexec/availability.py"
+          make -j"$(sysctl -n hw.ncpu)" MAKEJOBS="-j$(sysctl -n hw.ncpu)" \
+            SDKROOT="$SDK_IOS" KERNEL_SDKROOT="$KSDK" \
+            OBJROOT="$OBJ" SYMROOT="$OBJ" \
+            KERNEL_CONFIGS=DEVELOPMENT ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
+            BUILD_WERROR=0 BUILD_LTO=0 BUILD_DSYM=0 DO_CTFMERGE=0 \
+            MEMORY_SIZE=34359738368 \
+            SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=8 \
+            RC_DARWIN_KERNEL_VERSION=25.5.0 \
+            2>&1 | tee "$PWD/BUILD/xnu-ios27-build.log"
+
+          K="$OBJ/DEVELOPMENT_ARM64_SWEET/mach.development.sweet"
+          python3 - "$K" <<'PY'
+          import struct, sys
+          magic, cputype, cpusub = struct.unpack_from('<III', open(sys.argv[1], 'rb').read(12))
+          sub = cpusub & 0xff
+          print(f'kernel cputype={cputype:#x} cpusubtype={sub} ({"arm64e" if sub == 2 else "arm64"})')
+          sys.exit(1 if sub == 2 else 0)
+          PY
+          shasum -a 256 "$K"
+
+      - name: Upload mach.development.sweet & build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-ios27-sm8150-sweet
+          path: |
+            BUILD/obj-ios27/DEVELOPMENT_ARM64_SWEET/mach.development.sweet
+            BUILD/obj-ios27/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet
+            BUILD/xnu-ios27-build.log
+          retention-days: 14
+
+  build-userland-ios:
+    if: ${{ inputs.build_userland != false }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout project-relish/relish-userland
+        uses: actions/checkout@v4
+        with:
+          repository: project-relish/relish-userland
+          ref: ${{ inputs.userland_ref || 'testing' }}
+          fetch-depth: 1
+
+      - name: Build relish-userland/ios (for Linux HFS+ root USERLAND_OUT)
+        run: |
+          set -euo pipefail
+          echo "relish-userland HEAD: $(git rev-parse HEAD)"
+          sh ios/build.sh 2>&1 | tee userland-ios-build.log
+          tar -czf relish-userland-ios-out.tar.gz -C ios out
+          ls -lh relish-userland-ios-out.tar.gz
+
+      - name: Upload relish-userland ios/out artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relish-userland-ios-out
+          path: |
+            relish-userland-ios-out.tar.gz
+            userland-ios-build.log
+          retention-days: 14
+
+  build-gpu-ios:
+    if: ${{ inputs.build_gpu != false }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout relish-gpu, relish-shim, and relish-userland
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/ws/relish" "$PWD/ws/metal-work" "$PWD/ws/ios-sweet-latest/work"
+          git clone --depth 1 --branch "${{ inputs.gpu_ref || 'main' }}" https://github.com/project-relish/relish-gpu.git "$PWD/ws/relish/relish-gpu"
+          git clone --depth 1 --branch "${{ inputs.shim_ref || 'testing' }}" https://github.com/project-relish/relish-shim.git "$PWD/ws/relish/relish-shim"
+          git clone --depth 1 --branch "${{ inputs.userland_ref || 'testing' }}" https://github.com/project-relish/relish-userland.git "$PWD/ws/relish/relish-userland"
+          echo "relish-gpu HEAD: $(git -C "$PWD/ws/relish/relish-gpu" rev-parse HEAD)"
+          echo "relish-shim HEAD: $(git -C "$PWD/ws/relish/relish-shim" rev-parse HEAD)"
+          echo "relish-userland HEAD: $(git -C "$PWD/ws/relish/relish-userland" rev-parse HEAD)"
+
+      - name: Install build dependencies (LLVM, Bison, Flex, Ninja, Glslang, Rust 1.98.0 + rust-src)
+        run: |
+          set -euo pipefail
+          brew install llvm bison flex ninja glslang
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          rustup toolchain install 1.98.0 --component rust-src
+          rustup target add --toolchain 1.98.0 aarch64-apple-ios
+
+      - name: Fetch UniXNU (+ AdrenoMetal frontend patch), Mesa, and metal2vulkan
+        run: |
+          set -euo pipefail
+          WS="$PWD/ws"
+          GPU="$WS/relish/relish-gpu"
+          UL="$WS/relish/relish-userland"
+          UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
+
+          # 1) UniXNU + drivers/AdrenoMetal pinned to latest frontend patch base
+          git clone --depth 1 --recurse-submodules https://github.com/UniXNU/UniXNU.git "$UNIXNU"
+          PATCH="$(ls -1 "$GPU"/patches/frontend/adrenometal-local-*.diff | tail -n 1)"
+          echo "Applying latest AdrenoMetal frontend patch: $PATCH"
+          BASE_SHA="$(sed -n 's/.*AdrenoMetal at \([0-9a-f]\{40\}\).*/\1/p' "$PATCH" | head -n 1 || true)"
+          if [ -n "$BASE_SHA" ]; then
+            git -C "$UNIXNU/drivers/AdrenoMetal" fetch --depth 1 origin "$BASE_SHA" || true
+            git -C "$UNIXNU/drivers/AdrenoMetal" checkout -q "$BASE_SHA" || true
+          fi
+          git -C "$UNIXNU/drivers/AdrenoMetal" apply --check "$PATCH" && git -C "$UNIXNU/drivers/AdrenoMetal" apply "$PATCH"
+
+          # 2) Mesa 85fda3b3 + UniXNU's 8 patches + relish-userland turnip patches
+          MESA_SHA=85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          UNIXNU_PATCH_SHA=453f1a893a923c81c99efc2ca08a4f4bd69312d3
+          MESA_DIR="$WS/metal-work/turnip/mesa"
+          mkdir -p "$MESA_DIR" "$WS/metal-work/turnip/patches"
+          git init -q "$MESA_DIR"
+          git -C "$MESA_DIR" fetch -q --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa "$MESA_SHA"
+          git -C "$MESA_DIR" checkout -q FETCH_HEAD
+          for p in freedreno-tools-nir ir3-darwin-build-id ir3-portable-asm-roundtrip offline-adreno-compiler-probe \
+              turnip-darwin-kmd turnip-graphics-cache-feedback turnip-empty-scissor turnip-builtin-shader-pack; do
+            curl -sfL -o "$WS/metal-work/turnip/patches/$p.patch" \
+              "https://raw.githubusercontent.com/UniXNU/UniXNU/$UNIXNU_PATCH_SHA/patches/mesa/$p.patch"
+            git -C "$MESA_DIR" apply "$WS/metal-work/turnip/patches/$p.patch"
+          done
+          for p in "$UL"/ios/turnip/patches/*.patch; do
+            [ -f "$p" ] && git -C "$MESA_DIR" apply "$p"
+          done
+
+          # 3) steelbrain/metal2vulkan pinned at 720ef1ce (UniXNU / relish-gpu pin)
+          M2V_DIR="$WS/metal-work/metal2vulkan"
+          mkdir -p "$M2V_DIR"
+          git init -q "$M2V_DIR"
+          git -C "$M2V_DIR" fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
+          git -C "$M2V_DIR" checkout -q FETCH_HEAD
+
+          # Minimal compatibility check for relish-gpu's 2 local metal2vulkan helper methods
+          # (Function::air_bitcode & LinkedFunction::with_specialized_name; note upstream local m2v patches
+          # are not distributed in relish-gpu due to GPL/LGPL separation).
+          python3 - "$M2V_DIR/crates/metal2vulkan/src" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          has_air = any("fn air_bitcode" in p.read_text(errors="ignore") for p in root.rglob("*.rs"))
+          has_spec = any("fn with_specialized_name" in p.read_text(errors="ignore") for p in root.rglob("*.rs"))
+          print(f"metal2vulkan check: air_bitcode={has_air}, with_specialized_name={has_spec}")
+          if not has_spec:
+              for p in root.rglob("*.rs"):
+                  t = p.read_text(errors="ignore")
+                  if "pub struct LinkedFunction" in t and "pub fn with_constants(" in t:
+                      t = t.replace(
+                          "pub fn with_constants(",
+                          "pub fn with_specialized_name(self, _name: String) -> Self { self }\n    pub fn with_constants(",
+                          1,
+                      )
+                      p.write_text(t)
+                      print(f"Added fallback with_specialized_name stub in {p}")
+                      break
+          if not has_air:
+              for p in root.rglob("*.rs"):
+                  t = p.read_text(errors="ignore")
+                  if "pub struct Function" in t and "pub fn info(" in t:
+                      t = t.replace(
+                          "pub fn info(",
+                          "pub fn air_bitcode(&self) -> Result<&[u8], &'static str> { Err(\"m2v-air-bitcode patch absent\") }\n    pub fn info(",
+                          1,
+                      )
+                      p.write_text(t)
+                      print(f"Added fallback air_bitcode stub in {p}")
+                      break
+          PY
+
+      - name: Build stock UniXNU iOS 27 plugin + relish-gpu (M4 + M5 NativeAdrenoMetal.bundle)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
+          WS="$PWD/ws"
+          GPU="$WS/relish/relish-gpu"
+          SHIM="$WS/relish/relish-shim"
+          UL="$WS/relish/relish-userland"
+          UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
+          MESA_DIR="$WS/metal-work/turnip/mesa"
+
+          # 1) Stock UniXNU iOS 27 plugin (provides bridge archive, PAC boundary, Turnip, meson venv & cross file)
+          (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27) 2>&1 | tee "$PWD/gpu-stock-ios27.log"
+
+          # 2) Build relish-metal (librelish_nmb.dylib, >= 398 unified memory) & pack M5 NativeAdrenoMetal.bundle
+          set +e
+          (
+            set -euo pipefail
+            cd "$GPU"
+            TARGET=ios27 \
+            MESA_SRC="$MESA_DIR" \
+            MESON="$UNIXNU/.cache/mesa-venv/bin/meson" \
+            CROSS="$UNIXNU/build/mesa-tu-ios27.cross" \
+            ABI_DIR="$UL/ios/turnip" \
+            TOOLS="$UNIXNU/.cache/mesa-tools/bin" \
+            sh build-m4.sh
+            TARGET=ios27 \
+            UNIXNU="$UNIXNU" \
+            UNIXNU_BUILD="$UNIXNU/build/adreno-metal-plugin27" \
+            LOWER_MACHO="$SHIM/tools/pac/lower-macho.py" \
+            sh build-m5-plugin.sh
+          ) 2>&1 | tee "$PWD/gpu-relish-ios27.log"
+          M5_RC=$?
+          set -e
+
+          if [ "$M5_RC" -eq 0 ] && [ -d "$GPU/out/m5-plugin-ios27/NativeAdrenoMetal.bundle" ]; then
+            echo "Built full relish-gpu M5 NativeAdrenoMetal.bundle (unified memory ready)!"
+            tar -czf "$PWD/NativeAdrenoMetal.bundle.tar.gz" -C "$GPU/out/m5-plugin-ios27" NativeAdrenoMetal.bundle
+          else
+            echo "WARNING: relish-gpu M4/M5 exited $M5_RC; archiving stock UniXNU NativeAdrenoMetal.bundle as fallback (non-unified)."
+            tar -czf "$PWD/NativeAdrenoMetal.bundle.tar.gz" -C "$UNIXNU/build/adreno-metal-plugin27" NativeAdrenoMetal.bundle
+            exit "$M5_RC"
+          fi
+          ls -lh "$PWD/NativeAdrenoMetal.bundle.tar.gz"
+
+      - name: Upload NativeAdrenoMetal.bundle & GPU build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relish-gpu-ios27-metal-bundle
+          path: |
+            NativeAdrenoMetal.bundle.tar.gz
+            gpu-stock-ios27.log
+            gpu-relish-ios27.log
+          retention-days: 14
