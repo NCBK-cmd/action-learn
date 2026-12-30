@@ -42,8 +42,10 @@ workflows:
           PYEOF
           chmod +x "$KSDK/usr/local/libexec/availability.py"
 
+          export XNU_AVAILABILITY_PL="$KSDK/usr/local/libexec/availability.py"
           make -j"$(sysctl -n hw.ncpu)" SDKROOT="$SDK_IOS" ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
             DSTROOT="$KSDK" OBJROOT="$PWD/BUILD/obj-hdrs" SYMROOT="$PWD/BUILD/obj-hdrs" \
+            RC_DARWIN_KERNEL_VERSION=25.5.0 \
             installhdrs
 
           CC_KEXT="$(find /Applications/Xcode*.app -name 'libclang_rt.cc_kext.a' -o -name 'libcc_kext.a' 2>/dev/null | head -n 1 || true)"
