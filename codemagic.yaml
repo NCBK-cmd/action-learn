@@ -143,7 +143,7 @@ workflows:
           git clone --depth 1 --branch main https://github.com/project-relish/relish-gpu.git "$CM_BUILD_DIR/ws/relish/relish-gpu"
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$CM_BUILD_DIR/ws/relish/relish-shim"
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/ws/relish/relish-userland"
-          brew install llvm bison flex ninja glslang
+          brew install llvm bison flex ninja glslang shaderc zstd
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           fi
@@ -259,7 +259,7 @@ workflows:
           if m2v_commit:
               st = (u / "scripts/build-adreno-metal-plugin.py").read_text(errors="ignore")
               for name in ("metal2vulkan", "metal2vulkan-work", "m2v-work"):
-                  if name in st:
+                  if name == "metal2vulkan-work":
                       d = cache / name
                       if not d.exists():
                           d.mkdir(parents=True)
@@ -268,7 +268,7 @@ workflows:
                           subprocess.check_call(["git", "-C", str(d), "checkout", "-q", "FETCH_HEAD"])
           PYEOF
           (cd "$UNIXNU" && python3 scripts/build-turnip-darwin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-turnip-ios27.log"
-          (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-stock-ios27.log"
+          (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay --translator-source "$UNIXNU/.cache/metal2vulkan-work") 2>&1 | tee "$CM_BUILD_DIR/gpu-stock-ios27.log"
 
           set +e
           (
