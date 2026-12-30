@@ -215,7 +215,7 @@ jobs:
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           fi
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$(brew --prefix)/bin:$PATH"
           rustup toolchain install 1.98.0 --component rust-src
           rustup target add --toolchain 1.98.0 aarch64-apple-ios
 
@@ -301,7 +301,7 @@ jobs:
       - name: Build stock UniXNU iOS 27 plugin + relish-gpu (M4 + M5 NativeAdrenoMetal.bundle)
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$(brew --prefix)/opt/llvm/bin:$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
           WS="$PWD/ws"
           GPU="$WS/relish/relish-gpu"
           SHIM="$WS/relish/relish-shim"
