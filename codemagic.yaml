@@ -222,7 +222,7 @@ workflows:
           UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
           MESA_DIR="$WS/metal-work/turnip/mesa"
 
-          (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-stock-ios27.log"
+          (cd "$UNIXNU" && python3 scripts/build-turnip-darwin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-turnip-ios27.log"
 
           set +e
           (
