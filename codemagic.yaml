@@ -72,7 +72,7 @@ workflows:
             (cd /tmp/libdispatch && xcodebuild install -sdk "$SDK_IOS" \
               ARCHS=arm64 VALID_ARCHS=arm64 -target libfirehose_kernel \
               PRODUCT_NAME=firehose_kernel DSTROOT=/tmp/fh-dst \
-              HEADER_SEARCH_PATHS="$KSDK/usr/local/include $KSDK/usr/local/include/kernel $KSDK/System/Library/Frameworks/System.framework/PrivateHeaders")
+              HEADER_SEARCH_PATHS="$KSDK/System/Library/Frameworks/Kernel.framework/PrivateHeaders $KSDK/System/Library/Frameworks/Kernel.framework/Headers $KSDK/usr/local/include/kernel $KSDK/usr/local/include $KSDK/System/Library/Frameworks/System.framework/PrivateHeaders $KSDK/usr/include $PWD/EXTERNAL_HEADERS")
             cp /tmp/fh-dst/usr/local/lib/kernel/libfirehose_kernel.a "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
           fi
           ls -la "$KSDK/usr/local/lib/kernel"
