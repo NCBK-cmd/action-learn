@@ -275,6 +275,7 @@ workflows:
           (
             set -euo pipefail
             cd "$GPU"
+           sed -i '' '/FunctionStage::Extern/d' metal/src/nmb.rs
             TARGET=ios27 MESA_SRC="$MESA_DIR" MESON="$UNIXNU/.cache/mesa-venv/bin/meson" \
               CROSS="$UNIXNU/build/mesa-tu-ios27.cross" ABI_DIR="$UL/ios/turnip" \
               TOOLS="$UNIXNU/.cache/mesa-tools/bin" sh build-m4.sh
