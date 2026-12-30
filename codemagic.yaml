@@ -69,11 +69,11 @@ workflows:
             cp "$KDK_FH" "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
           else
             git clone --depth 1 https://github.com/apple-oss-distributions/libdispatch.git /tmp/libdispatch
+            python3 -c 'import pathlib,sys; k,x,s=sys.argv[1:4]; e=f" /tmp/libdispatch /tmp/libdispatch/private /tmp/libdispatch/src /tmp/libdispatch/src/firehose {x}/libkern/firehose {k}/System/Library/Frameworks/Kernel.framework/PrivateHeaders/firehose {k}/System/Library/Frameworks/Kernel.framework/PrivateHeaders {k}/System/Library/Frameworks/Kernel.framework/Headers {k}/usr/local/include/kernel {k}/usr/local/include {k}/System/Library/Frameworks/System.framework/PrivateHeaders {k}/usr/include {x}/EXTERNAL_HEADERS {s}/usr/include"; p=pathlib.Path("/tmp/libdispatch/xcodeconfig/libfirehose_kernel.xcconfig"); ls=[l+e if l.lstrip().startswith("HEADER_SEARCH_PATHS") else l for l in p.read_text().splitlines()]; ls.append("HEADER_SEARCH_PATHS = $(inherited)"+e) if not any(l.lstrip().startswith("HEADER_SEARCH_PATHS") for l in ls) else None; p.write_text("\n".join(ls)+"\n")' "$KSDK" "$CM_BUILD_DIR/xnu" "$SDK_IOS"
             (cd /tmp/libdispatch && xcodebuild install -sdk "$SDK_IOS" \
               ARCHS=arm64 VALID_ARCHS=arm64 -target libfirehose_kernel \
-              PRODUCT_NAME=firehose_kernel DSTROOT=/tmp/fh-dst \
-              HEADER_SEARCH_PATHS="$KSDK/System/Library/Frameworks/Kernel.framework/PrivateHeaders $KSDK/System/Library/Frameworks/Kernel.framework/Headers $KSDK/usr/local/include/kernel $KSDK/usr/local/include $KSDK/System/Library/Frameworks/System.framework/PrivateHeaders $KSDK/usr/include $CM_BUILD_DIR/xnu/EXTERNAL_HEADERS $SDK_IOS/usr/include")
-            cp /tmp/fh-dst/usr/local/lib/kernel/libfirehose_kernel.a "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
+              PRODUCT_NAME=firehose_kernel DSTROOT=/tmp/fh-dst)
+            ditto /tmp/fh-dst/usr/local "$KSDK/usr/local"
           fi
           ls -la "$KSDK/usr/local/lib/kernel"
 
