@@ -222,7 +222,7 @@ workflows:
           UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
           MESA_DIR="$WS/metal-work/turnip/mesa"
 
-         python3 - "$UNIXNU" <<'PYEOF'
+          python3 - "$UNIXNU" <<'PYEOF'
           import json, pathlib, subprocess, sys
           u = pathlib.Path(sys.argv[1])
           cache = u / ".cache"
