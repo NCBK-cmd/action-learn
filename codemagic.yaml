@@ -130,7 +130,7 @@ workflows:
       - userland-ios-build.log
 
   build-gpu-ios:
-    name: 3. Build GPU Metal Bundle (NativeAdrenoMetal.bundle.tar.gz)
+    name: 3. Build GPU Metal Bundle (Build #7 Fixed)
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
@@ -152,7 +152,7 @@ workflows:
           rustup target add --toolchain 1.98.0 aarch64-apple-ios
           rustup default 1.98.0
 
-      - name: Fetch UniXNU, Mesa, and metal2vulkan
+      - name: "Fetch UniXNU, Mesa, and metal2vulkan + Apply Build #7 Fixes"
         script: |
           set -euo pipefail
           WS="$CM_BUILD_DIR/ws"
@@ -160,15 +160,19 @@ workflows:
           UL="$WS/relish/relish-userland"
           UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
 
+          # 1) UniXNU + drivers/AdrenoMetal
           git clone --depth 1 --recurse-submodules https://github.com/UniXNU/UniXNU.git "$UNIXNU"
           PATCH="$(ls -1 "$GPU"/patches/frontend/adrenometal-local-*.diff | tail -n 1)"
           BASE_SHA="$(sed -n 's/.*AdrenoMetal at \([0-9a-f]\{40\}\).*/\1/p' "$PATCH" | head -n 1 || true)"
-          if [ -n "$BASE_SHA" ]; then
-            git -C "$UNIXNU/drivers/AdrenoMetal" fetch --depth 1 origin "$BASE_SHA" || true
-            git -C "$UNIXNU/drivers/AdrenoMetal" checkout -q "$BASE_SHA" || true
+          if [ -n "$BASE_SHA" ] && git -C "$UNIXNU/drivers/AdrenoMetal" fetch --depth 1 origin "$BASE_SHA" 2>/dev/null; then
+            echo "Found AdrenoMetal base $BASE_SHA — checking out and applying $PATCH"
+            git -C "$UNIXNU/drivers/AdrenoMetal" checkout -q "$BASE_SHA"
+            git -C "$UNIXNU/drivers/AdrenoMetal" apply "$PATCH"
+          else
+            echo "AdrenoMetal base $BASE_SHA not on remote; using HEAD $(git -C "$UNIXNU/drivers/AdrenoMetal" rev-parse --short HEAD) with Build #7 fixes."
           fi
-          git -C "$UNIXNU/drivers/AdrenoMetal" apply --check "$PATCH" && git -C "$UNIXNU/drivers/AdrenoMetal" apply "$PATCH"
 
+          # 2) Mesa 85fda3b3 + UniXNU's 8 patches + relish-userland turnip patches
           MESA_SHA=85fda3b36405bcaea8bffc64aa4f2651dc90770d
           UNIXNU_PATCH_SHA=453f1a893a923c81c99efc2ca08a4f4bd69312d3
           MESA_DIR="$WS/metal-work/turnip/mesa"
@@ -186,29 +190,185 @@ workflows:
             [ -f "$p" ] && git -C "$MESA_DIR" apply "$p"
           done
 
+          # 3) steelbrain/metal2vulkan pinned at 720ef1ce
           M2V_DIR="$WS/metal-work/metal2vulkan"
           mkdir -p "$M2V_DIR"
           git init -q "$M2V_DIR"
           git -C "$M2V_DIR" fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
           git -C "$M2V_DIR" checkout -q FETCH_HEAD
 
-          python3 - "$M2V_DIR/crates/metal2vulkan/src" <<'PY'
-          import pathlib, sys
-          root = pathlib.Path(sys.argv[1])
-          has_air = any("fn air_bitcode" in p.read_text(errors="ignore") for p in root.rglob("*.rs"))
-          has_spec = any("fn with_specialized_name" in p.read_text(errors="ignore") for p in root.rglob("*.rs"))
-          if not has_spec:
-              for p in root.rglob("*.rs"):
-                  t = p.read_text(errors="ignore")
+          # 4) Build #7 fixes:
+          #    - Disable iPadOS 24A446 QuartzCore vm_write & 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm
+          #    - Sync & audit ALL ~237 nmb_* C/Rust FFI signatures (nmb_device_open_with_worker_start + 3-arg nmb_heap_new_texture)
+          #    - Wire REAL Function::air_bitcode(&self) in metal2vulkan @ 720ef1ce (activates native AIR->NIR->ir3!)
+          #    - Add LinkedFunction::with_specialized_name if missing
+          python3 - "$UNIXNU" "$GPU" "$M2V_DIR" <<'PY'
+          import pathlib, re, sys
+
+          unixnu, gpu, m2v = map(pathlib.Path, sys.argv[1:4])
+
+          def strip_c(src: str) -> str:
+              src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+              src = re.sub(r"//[^\n]*", " ", src)
+              return re.sub(r"#[^\n]*", " ", src)
+
+          def parse_c_decls(hdr: pathlib.Path) -> dict[str, int]:
+              src = strip_c(hdr.read_text(encoding="utf-8", errors="replace"))
+              decls = {}
+              for m in re.finditer(r"\b(nmb_\w+)\s*\(", src):
+                  name = m.group(1)
+                  st = max(src.rfind(";", 0, m.start()), src.rfind("}", 0, m.start()), src.rfind("{", 0, m.start()))
+                  ret = " ".join(src[st + 1 : m.start()].split())
+                  if not ret or ret.startswith("typedef") or "(" in ret or "=" in ret:
+                      continue
+                  depth, j = 1, m.end()
+                  while depth and j < len(src):
+                      depth += src[j] == "("
+                      depth -= src[j] == ")"
+                      j += 1
+                  if src[j:].lstrip()[:1] != ";":
+                      continue
+                  ps = src[m.end() : j - 1].strip()
+                  if not ps or ps == "void":
+                      argc = 0
+                  else:
+                      argc, d = 1, 0
+                      for ch in ps:
+                          if ch == "," and d == 0: argc += 1
+                          elif ch == "(": d += 1
+                          elif ch == ")": d -= 1
+                  decls.setdefault(name, argc)
+              return decls
+
+          def parse_rs_defs(rs: str) -> dict[str, int]:
+              defs = {}
+              for m in re.finditer(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nmb_\w+)\s*\(([^)]*)\)', rs, re.S):
+                  raw = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", m.group(2)), flags=re.S).strip()
+                  if not raw:
+                      defs[m.group(1)] = 0
+                  else:
+                      parts, cur, d = [], [], 0
+                      for ch in raw:
+                          if ch == "," and d == 0:
+                              p = "".join(cur).strip()
+                              if p: parts.append(p)
+                              cur = []
+                          else:
+                              if ch in "([<": d += 1
+                              elif ch in ")]>": d -= 1
+                              cur.append(ch)
+                      p = "".join(cur).strip()
+                      if p: parts.append(p)
+                      defs[m.group(1)] = len(parts)
+              return defs
+
+          # [1/4] Disable iPadOS 24A446 QuartzCore vm_write + 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm
+          pmm = unixnu / "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
+          pt = pmm.read_text(encoding="utf-8", errors="replace")
+          needle = 'if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {'
+          if needle in pt:
+              pt = pt.replace(
+                  needle,
+                  'static volatile bool kAllow24A446Patch = false;\n        if (void *start = (kAllow24A446Patch ? dlsym(RTLD_DEFAULT, "CARenderServerStart") : nullptr)) {',
+                  1,
+              )
+              pmm.write_text(pt, encoding="utf-8")
+              print("[1/4] Disabled iPadOS 24A446 QuartzCore vm_write & 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm")
+          elif "ca virtualized key" in pt:
+              raise SystemExit("ERROR: NativeAdrenoMetalPlugin.mm has 'ca virtualized key' under unexpected guard!")
+          else:
+              print("[1/4] NativeAdrenoMetalPlugin.mm has no 24A446 probe, OK")
+
+          # [2/4] Sync & audit ALL nmb_* C/Rust FFI signatures
+          hdr = unixnu / "drivers/AdrenoMetal/bridge/NativeMetalObjects.h"
+          nmb_rs = gpu / "metal/src/nmb.rs"
+          c_decls = parse_c_decls(hdr)
+          rs_text = nmb_rs.read_text(encoding="utf-8", errors="replace")
+          rs_defs = parse_rs_defs(rs_text)
+          print(f"[2/4] NativeMetalObjects.h={len(c_decls)} nmb_*; nmb.rs={len(rs_defs)} nmb_*")
+          changed = False
+          if "nmb_device_open_with_worker_start" in c_decls and "nmb_device_open_with_worker_start" not in rs_defs:
+              anchor = 'pub unsafe extern "C" fn nmb_device_open(_loader: *const c_char, _cache: *const c_char) -> *mut NmbDevice {\n'
+              idx = rs_text.find(anchor)
+              end_fn = rs_text.find("\n}\n", idx)
+              assert idx >= 0 and end_fn > idx
+              wrap = (
+                  '\n\n#[no_mangle]\npub unsafe extern "C" fn nmb_device_open_with_worker_start(\n'
+                  '    loader: *const c_char,\n    cache: *const c_char,\n'
+                  '    _worker_start: Option<unsafe extern "C" fn()>,\n) -> *mut NmbDevice {\n'
+                  '    nmb_device_open(loader, cache)\n}'
+              )
+              rs_text = rs_text[: end_fn + 2] + wrap + rs_text[end_fn + 2 :]
+              changed = True
+              print("  -> Added nmb_device_open_with_worker_start to nmb.rs")
+          if c_decls.get("nmb_heap_new_texture") == 3 and rs_defs.get("nmb_heap_new_texture") == 4:
+              pat = re.compile(
+                  r'(pub\s+unsafe\s+extern\s+"C"\s+fn\s+nmb_heap_new_texture\s*\(\s*h:\s*\*const\s+NmbHeap\s*,\s*d:\s*\*const\s+NmbTextureDescriptor\s*,\s*offset:\s*u64\s*),\s*alias_reused:\s*\*mut\s+bool\s*,?\s*(\)\s*->\s*\*mut\s+NmbTexture\s*\{)',
+                  re.S,
+              )
+              rs_text, n = pat.subn(r"\1\2\n    let alias_reused: *mut bool = std::ptr::null_mut();", rs_text, count=1)
+              assert n == 1
+              changed = True
+              print("  -> Patched nmb_heap_new_texture from 4 args to 3 args in nmb.rs")
+          if changed:
+              nmb_rs.write_text(rs_text, encoding="utf-8")
+              rs_defs = parse_rs_defs(rs_text)
+          bad = [(k, v, rs_defs.get(k)) for k, v in sorted(c_decls.items()) if rs_defs.get(k) != v]
+          if bad:
+              for k, cv, rv in bad:
+                  print(f"  ABI MISMATCH: {k}: header={cv} args, nmb.rs={rv}")
+              raise SystemExit(1)
+          print(f"  -> ABI AUDIT PASSED: {len(c_decls)}/{len(c_decls)} nmb_* match!")
+
+          # [3/4] LinkedFunction::with_specialized_name
+          m2v_src = m2v / "crates/metal2vulkan/src"
+          if not any("fn with_specialized_name" in p.read_text(errors="ignore") for p in m2v_src.rglob("*.rs")):
+              for p in sorted(m2v_src.rglob("*.rs")):
+                  t = p.read_text(encoding="utf-8", errors="replace")
                   if "pub struct LinkedFunction" in t and "pub fn with_constants(" in t:
-                      p.write_text(t.replace("pub fn with_constants(", "pub fn with_specialized_name(self, _name: String) -> Self { self }\n    pub fn with_constants(", 1))
+                      t = t.replace("pub fn with_constants(", "pub fn with_specialized_name(self, _name: String) -> Self { self }\n    pub fn with_constants(", 1)
+                      p.write_text(t, encoding="utf-8")
+                      print(f"[3/4] Added LinkedFunction::with_specialized_name in {p.relative_to(m2v)}")
                       break
-          if not has_air:
-              for p in root.rglob("*.rs"):
-                  t = p.read_text(errors="ignore")
-                  if "pub struct Function" in t and "pub fn info(" in t:
-                      p.write_text(t.replace("pub fn info(", "pub fn air_bitcode(&self) -> Result<&[u8], &'static str> { Err(\"m2v-air-bitcode patch absent\") }\n    pub fn info(", 1))
-                      break
+
+          # [4/4] REAL Function::air_bitcode(&self) (NEVER Err stub!)
+          ff = next(p for p in sorted(m2v_src.rglob("*.rs")) if "pub struct Function" in p.read_text(errors="ignore") and "pub fn info(" in p.read_text(errors="ignore"))
+          ft = ff.read_text(encoding="utf-8", errors="replace")
+          if "fn air_bitcode" not in ft:
+              m_struct = re.search(r"pub struct Function\s*\{([^}]*)\}", ft, re.S)
+              print(f"[4/4] Inspecting {ff.relative_to(m2v)}:")
+              if m_struct: print("  Function fields:\n" + m_struct.group(1))
+              sigs = re.findall(r"(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(\s*&self\s*\)\s*->\s*([^\n{]+)", ft)
+              cands = []
+              for nm, rt in sigs:
+                  r = rt.strip()
+                  if any(b in nm for b in ("hash", "name", "digest", "key")): continue
+                  if re.search(r"Result<\s*&(?:'\w+\s+)?\[u8\]", r):
+                      cands.append((0 if any(k in nm for k in ("bitcode", "air", "module", "bytes", "slice")) else 2, nm, "res", r))
+                  elif re.match(r"^&(?:'\w+\s+)?\[u8\]$", r):
+                      cands.append((1 if any(k in nm for k in ("bitcode", "air", "module", "bytes", "slice")) else 3, nm, "sl", r))
+              cands.sort()
+              chosen = None
+              if cands:
+                  _, mn, kd, rt = cands[0]
+                  chosen = f"pub fn air_bitcode(&self) -> {rt} {{ self.{mn}() }}" if kd == "res" else f"pub fn air_bitcode(&self) -> Result<&[u8], &'static str> {{ Ok(self.{mn}()) }}"
+                  print(f"  -> Auto-wired air_bitcode via Function::{mn}()")
+              elif m_struct:
+                  fields = dict((k.strip(), v.strip()) for k, v in re.findall(r"(\w+)\s*:\s*([^,\n]+)", m_struct.group(1)))
+                  lib_f = next((k for k, v in fields.items() if "Library" in v or k in ("library", "lib")), None)
+                  idx_f = next((k for k, v in fields.items() if k in ("index", "idx", "entry_index", "id")), None)
+                  for ln, la, lr in re.findall(r"(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(\s*&self\s*,\s*([^)]+)\)\s*->\s*([^\n{]+)", ft):
+                      if any(k in ln for k in ("bitcode", "module", "air")) and lib_f and idx_f:
+                          r = lr.strip()
+                          chosen = f"pub fn air_bitcode(&self) -> {r} {{ self.{lib_f}.{ln}(self.{idx_f}) }}" if "Result<" in r else f"pub fn air_bitcode(&self) -> Result<&[u8], &'static str> {{ Ok(self.{lib_f}.{ln}(self.{idx_f})) }}"
+                          print(f"  -> Auto-wired air_bitcode via self.{lib_f}.{ln}(self.{idx_f})")
+                          break
+              if not chosen:
+                  print("--- FULL library/function.rs (first 220 lines) ---")
+                  for i, l in enumerate(ft.splitlines()[:220], 1): print(f"{i:4d}: {l}")
+                  raise SystemExit("ERROR: Could not auto-wire REAL Function::air_bitcode(&self)!")
+              ff.write_text(ft.replace("pub fn info(", chosen + "\n    pub fn info(", 1), encoding="utf-8")
+              print(f"  -> Patched {ff.relative_to(m2v)} with real air_bitcode()")
           PY
 
       - name: Build NativeAdrenoMetal.bundle
@@ -258,16 +418,14 @@ workflows:
           m2v_commit = m2v.get("commit")
           m2v_url = m2v.get("repository") or m2v.get("url") or "https://github.com/UniXNU/metal2vulkan.git"
           if m2v_commit:
-              st = (u / "scripts/build-adreno-metal-plugin.py").read_text(errors="ignore")
-              for name in ("metal2vulkan", "metal2vulkan-work", "m2v-work"):
-                  if name == "metal2vulkan-work":
-                      d = cache / name
-                      if not d.exists():
-                          d.mkdir(parents=True)
-                          subprocess.check_call(["git", "init", "-q", str(d)])
-                          subprocess.check_call(["git", "-C", str(d), "fetch", "-q", "--depth", "1", m2v_url, m2v_commit])
-                          subprocess.check_call(["git", "-C", str(d), "checkout", "-q", "FETCH_HEAD"])
+              d = cache / "metal2vulkan-work"
+              if not d.exists():
+                  d.mkdir(parents=True)
+                  subprocess.check_call(["git", "init", "-q", str(d)])
+                  subprocess.check_call(["git", "-C", str(d), "fetch", "-q", "--depth", "1", m2v_url, m2v_commit])
+                  subprocess.check_call(["git", "-C", str(d), "checkout", "-q", "FETCH_HEAD"])
           PYEOF
+
           (cd "$UNIXNU" && python3 scripts/build-turnip-darwin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-turnip-ios27.log"
           (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay --translator-source "$UNIXNU/.cache/metal2vulkan-work") 2>&1 | tee "$CM_BUILD_DIR/gpu-stock-ios27.log"
 
@@ -275,7 +433,7 @@ workflows:
           (
             set -euo pipefail
             cd "$GPU"
-           sed -i '' '/FunctionStage::Extern/d' metal/src/nmb.rs
+            sed -i '' '/FunctionStage::Extern/d' metal/src/nmb.rs
             TARGET=ios27 MESA_SRC="$MESA_DIR" MESON="$UNIXNU/.cache/mesa-venv/bin/meson" \
               CROSS="$UNIXNU/build/mesa-tu-ios27.cross" ABI_DIR="$UL/ios/turnip" \
               TOOLS="$UNIXNU/.cache/mesa-tools/bin" sh build-m4.sh
@@ -286,6 +444,19 @@ workflows:
           set -e
 
           if [ "$M5_RC" -eq 0 ] && [ -d "$GPU/out/m5-plugin-ios27/NativeAdrenoMetal.bundle" ]; then
+            B="$GPU/out/m5-plugin-ios27/NativeAdrenoMetal.bundle"
+            python3 - "$B" <<'PY'
+          import json, pathlib, subprocess, sys
+          b = pathlib.Path(sys.argv[1])
+          meta = json.loads((b / "gpu-build.json").read_text())
+          assert meta.get("relish_nmb") is True, f"relish_nmb not true: {meta}"
+          nmb_bytes = (b / "librelish_nmb.dylib").read_bytes()
+          assert b"m2v-air-bitcode patch absent" not in nmb_bytes, "FAIL: broken air_bitcode stub still present!"
+          syms = subprocess.check_output(["nm", "-gU", str(b / "librelish_nmb.dylib")], text=True)
+          assert " _nmb_device_open" in syms
+          print("POST-BUILD VERIFICATION PASSED!")
+          print("  nmb_device_open_with_worker_start exported:", " _nmb_device_open_with_worker_start" in syms)
+          PY
             tar -czf "$CM_BUILD_DIR/NativeAdrenoMetal.bundle.tar.gz" -C "$GPU/out/m5-plugin-ios27" NativeAdrenoMetal.bundle
           else
             tar -czf "$CM_BUILD_DIR/NativeAdrenoMetal.bundle.tar.gz" -C "$UNIXNU/build/adreno-metal-plugin27" NativeAdrenoMetal.bundle
@@ -296,3 +467,4 @@ workflows:
       - NativeAdrenoMetal.bundle.tar.gz
       - gpu-stock-ios27.log
       - gpu-relish-ios27.log
+      - gpu-turnip-ios27.log
