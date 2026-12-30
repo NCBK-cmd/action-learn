@@ -222,7 +222,38 @@ workflows:
           UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
           MESA_DIR="$WS/metal-work/turnip/mesa"
 
+         python3 - "$UNIXNU" <<'PYEOF'
+          import json, pathlib, subprocess, sys
+          u = pathlib.Path(sys.argv[1])
+          cache = u / ".cache"
+          cache.mkdir(parents=True, exist_ok=True)
+          pins_path = u / "scripts/data/gpu-metal-vulkan-inputs.json"
+          pins = json.loads(pins_path.read_text()) if pins_path.exists() else {}
+          print("UniXNU GPU pins:", json.dumps(pins, indent=2))
+          mesa_commit = pins.get("mesa", {}).get("commit", "85fda3b36405bcaea8bffc64aa4f2651dc90770d")
+          mesa_url = pins.get("mesa", {}).get("url") or "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa"
+          mw = cache / "mesa-work"
+          if not mw.exists():
+              mw.mkdir(parents=True)
+              subprocess.check_call(["git", "init", "-q", str(mw)])
+              subprocess.check_call(["git", "-C", str(mw), "fetch", "-q", "--depth", "1", mesa_url, mesa_commit])
+              subprocess.check_call(["git", "-C", str(mw), "checkout", "-q", "FETCH_HEAD"])
+          m2v = pins.get("metal2vulkan") or pins.get("translator") or {}
+          m2v_commit = m2v.get("commit")
+          m2v_url = m2v.get("url") or "https://github.com/UniXNU/metal2vulkan.git"
+          if m2v_commit:
+              st = (u / "scripts/build-adreno-metal-plugin.py").read_text(errors="ignore")
+              for name in ("metal2vulkan", "metal2vulkan-work", "m2v-work"):
+                  if name in st:
+                      d = cache / name
+                      if not d.exists():
+                          d.mkdir(parents=True)
+                          subprocess.check_call(["git", "init", "-q", str(d)])
+                          subprocess.check_call(["git", "-C", str(d), "fetch", "-q", "--depth", "1", m2v_url, m2v_commit])
+                          subprocess.check_call(["git", "-C", str(d), "checkout", "-q", "FETCH_HEAD"])
+          PYEOF
           (cd "$UNIXNU" && python3 scripts/build-turnip-darwin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-turnip-ios27.log"
+          (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-stock-ios27.log"
 
           set +e
           (
