@@ -45,7 +45,7 @@ on:
 
 jobs:
   build-xnu-ios:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Checkout project-relish/relish-xnu-sm8150
@@ -164,7 +164,7 @@ jobs:
 
   build-userland-ios:
     if: ${{ inputs.build_userland != false }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - name: Checkout project-relish/relish-userland
@@ -194,7 +194,7 @@ jobs:
 
   build-gpu-ios:
     if: ${{ inputs.build_gpu != false }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - name: Checkout relish-gpu, relish-shim, and relish-userland
