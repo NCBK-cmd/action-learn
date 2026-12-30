@@ -227,20 +227,35 @@ workflows:
           u = pathlib.Path(sys.argv[1])
           cache = u / ".cache"
           cache.mkdir(parents=True, exist_ok=True)
-          pins_path = u / "scripts/data/gpu-metal-vulkan-inputs.json"
-          pins = json.loads(pins_path.read_text()) if pins_path.exists() else {}
-          print("UniXNU GPU pins:", json.dumps(pins, indent=2))
-          mesa_commit = pins.get("mesa", {}).get("commit", "85fda3b36405bcaea8bffc64aa4f2651dc90770d")
-          mesa_url = pins.get("mesa", {}).get("url") or "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa"
+          venv = cache / "mesa-venv"
+          if not (venv / "bin/meson").exists():
+              subprocess.check_call([sys.executable, "-m", "venv", str(venv)])
+              subprocess.check_call([str(venv / "bin/pip"), "install", "-q", "meson", "mako", "pyyaml", "packaging", "ply"])
+          apins = json.loads((u / "scripts/data/adreno-compiler-inputs.json").read_text())
+          mesa_commit = apins["mesa"]["commit"]
           mw = cache / "mesa-work"
           if not mw.exists():
               mw.mkdir(parents=True)
               subprocess.check_call(["git", "init", "-q", str(mw)])
-              subprocess.check_call(["git", "-C", str(mw), "fetch", "-q", "--depth", "1", mesa_url, mesa_commit])
+              subprocess.check_call(["git", "-C", str(mw), "fetch", "-q", "--depth", "1", "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa", mesa_commit])
               subprocess.check_call(["git", "-C", str(mw), "checkout", "-q", "FETCH_HEAD"])
-          m2v = pins.get("metal2vulkan") or pins.get("translator") or {}
+              patch_list = apins.get("patches") or apins.get("mesa", {}).get("patches") or []
+              if isinstance(patch_list, dict):
+                  patch_list = list(patch_list.keys())
+              if not patch_list:
+                  patch_list = [str(p.relative_to(u)) for p in sorted((u / "patches/mesa").glob("*.patch"))]
+              for item in patch_list:
+                  rel = item.get("path") or item.get("file") or item.get("name") if isinstance(item, dict) else str(item)
+                  pf = u / rel if not rel.startswith("/") else pathlib.Path(rel)
+                  if not pf.exists():
+                      pf = u / "patches/mesa" / rel
+                  if pf.exists():
+                      subprocess.check_call(["git", "-C", str(mw), "apply", str(pf)])
+          gpins_path = u / "scripts/data/gpu-metal-vulkan-inputs.json"
+          gpins = json.loads(gpins_path.read_text()) if gpins_path.exists() else {}
+          m2v = gpins.get("translator") or gpins.get("metal2vulkan") or {}
           m2v_commit = m2v.get("commit")
-          m2v_url = m2v.get("url") or "https://github.com/UniXNU/metal2vulkan.git"
+          m2v_url = m2v.get("repository") or m2v.get("url") or "https://github.com/UniXNU/metal2vulkan.git"
           if m2v_commit:
               st = (u / "scripts/build-adreno-metal-plugin.py").read_text(errors="ignore")
               for name in ("metal2vulkan", "metal2vulkan-work", "m2v-work"):
