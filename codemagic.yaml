@@ -150,6 +150,7 @@ workflows:
           export PATH="$HOME/.cargo/bin:$(brew --prefix)/bin:$PATH"
           rustup toolchain install 1.98.0 --component rust-src
           rustup target add --toolchain 1.98.0 aarch64-apple-ios
+          rustup default 1.98.0
 
       - name: Fetch UniXNU, Mesa, and metal2vulkan
         script: |
