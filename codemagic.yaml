@@ -461,11 +461,47 @@ workflows:
               return src.sample(s, uv);
           }
           METALEOF
-          if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+          compile_metal() {
+            local out="$1" src="$2"
+            if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+              xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$out" "$src" && return 0
+            fi
+            for xd in /Applications/Xcode*.app; do
+              [ -d "$xd/Contents/Developer" ] || continue
+              if DEVELOPER_DIR="$xd/Contents/Developer" xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+                echo "Using pre-installed Metal toolchain from $xd"
+                DEVELOPER_DIR="$xd/Contents/Developer" xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$out" "$src" && return 0
+              fi
+            done
             echo "Metal Toolchain missing — downloading via xcodebuild -downloadComponent MetalToolchain..."
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-          xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$ROT_W/rotate_turn_metallib" "$ROT_W/rotate_turn.metal"
+            xcodebuild -downloadComponent MetalToolchain || true
+            for _ in 1 2 3 4 5; do
+              if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+                xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$out" "$src" && return 0
+              fi
+              sleep 3
+            done
+            local dmg
+            dmg="$(find /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain -name '*.dmg' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$dmg" ]; then
+              echo "Mounting downloaded MetalToolchain DMG directly: $dmg"
+              mkdir -p /tmp/mt-mnt
+              hdiutil attach -readonly -nobrowse -mountpoint /tmp/mt-mnt "$dmg"
+              local mbin
+              mbin="$(find /tmp/mt-mnt -path '*/bin/metal' \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
+              echo "Found direct metal binary: $mbin"
+              local sdk
+              sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+              "$mbin" -isysroot "$sdk" -mios-version-min=16.0 -o "$out" "$src"
+              local rc=$?
+              hdiutil detach /tmp/mt-mnt -quiet || true
+              return "$rc"
+            fi
+            echo "ERROR: Could not locate or mount Metal compiler!" >&2
+            return 1
+          }
+          compile_metal "$ROT_W/rotate_turn_metallib" "$ROT_W/rotate_turn.metal"
+          [ -s "$ROT_W/rotate_turn_metallib" ] || { echo "ERROR: empty rotate_turn_metallib!" >&2; exit 1; }
           (cd "$ROT_W" && xxd -i rotate_turn_metallib > "$UNIXNU/drivers/AdrenoMetal/rotate_turn_metallib.h")
           ls -lh "$UNIXNU/drivers/AdrenoMetal/rotate_turn_metallib.h"
 
