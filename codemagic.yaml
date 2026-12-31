@@ -1228,3 +1228,118 @@ workflows:
     artifacts:
       - relish-sbkeep-signd.tar.gz
       - unicorn-ios-build.log
+
+  build-hfs-grow-ios:
+    name: "6. Build hfs-grow (Online 30GiB -> 39.5GiB HFS+ Root Expander)"
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: latest
+    scripts:
+      - name: Compile hfs-grow (plain arm64 iOS binary)
+        script: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CLANG="$(xcrun --sdk iphoneos --find clang)"
+          cat > "$CM_BUILD_DIR/hfs-grow.c" <<'CEOF'
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/attr.h>
+          #include <sys/ioctl.h>
+          #include <sys/mount.h>
+          #include <unistd.h>
+
+          #ifndef DKIOCGETBLOCKSIZE
+          #define DKIOCGETBLOCKSIZE _IOR('d', 24, uint32_t)
+          #endif
+          #ifndef DKIOCGETBLOCKCOUNT
+          #define DKIOCGETBLOCKCOUNT _IOR('d', 25, uint64_t)
+          #endif
+          #ifndef HFSIOC_RESIZE_VOLUME
+          #define HFSIOC_RESIZE_VOLUME _IOW('h', 2, uint64_t)
+          #endif
+
+          int main(int argc, char **argv) {
+              const char *mnt = "/";
+              struct statfs sf;
+              if (statfs(mnt, &sf) != 0) {
+                  perror("statfs");
+                  return 1;
+              }
+              uint64_t cur_bytes = (uint64_t)sf.f_blocks * (uint64_t)sf.f_bsize;
+              uint64_t free_bytes = (uint64_t)sf.f_bfree * (uint64_t)sf.f_bsize;
+              printf("mount=%s fstype=%s dev=%s bsize=%u cur=%llu (%.2f GiB) free=%llu (%.2f GiB)\n",
+                     mnt, sf.f_fstypename, sf.f_mntfromname, sf.f_bsize,
+                     (unsigned long long)cur_bytes, cur_bytes / 1073741824.0,
+                     (unsigned long long)free_bytes, free_bytes / 1073741824.0);
+
+              uint32_t blksize = 0;
+              uint64_t blkcnt = 0;
+              int fd = open(sf.f_mntfromname, O_RDONLY);
+              if (fd >= 0) {
+                  if (ioctl(fd, DKIOCGETBLOCKSIZE, &blksize) == 0 &&
+                      ioctl(fd, DKIOCGETBLOCKCOUNT, &blkcnt) == 0) {
+                      uint64_t dev_bytes = (uint64_t)blksize * blkcnt;
+                      printf("device=%s sector=%u count=%llu total=%llu (%.3f GiB)\n",
+                             sf.f_mntfromname, blksize, (unsigned long long)blkcnt,
+                             (unsigned long long)dev_bytes, dev_bytes / 1073741824.0);
+                  } else {
+                      printf("device ioctl failed: %s\n", strerror(errno));
+                  }
+                  close(fd);
+              } else {
+                  printf("open(%s) failed: %s\n", sf.f_mntfromname, strerror(errno));
+              }
+
+              if (argc < 2 || strcmp(argv[1], "--info") == 0) {
+                  printf("Usage: %s <target_bytes>\n", argv[0]);
+                  return 0;
+              }
+              char *end = NULL;
+              uint64_t target = strtoull(argv[1], &end, 0);
+              if (!end || *end != '\0' || target <= cur_bytes || (target % 4096) != 0) {
+                  fprintf(stderr, "invalid target_bytes=%s (must be > cur_bytes and 4096-aligned)\n", argv[1]);
+                  return 2;
+              }
+              if (blksize && blkcnt && target > (uint64_t)blksize * blkcnt) {
+                  fprintf(stderr, "target %llu exceeds device size %llu\n",
+                          (unsigned long long)target, (unsigned long long)((uint64_t)blksize * blkcnt));
+                  return 2;
+              }
+              printf("Calling fsctl(\"%s\", HFSIOC_RESIZE_VOLUME, %llu [%.3f GiB])...\n",
+                     mnt, (unsigned long long)target, target / 1073741824.0);
+              if (fsctl(mnt, HFSIOC_RESIZE_VOLUME, &target, 0) != 0) {
+                  fprintf(stderr, "fsctl(HFSIOC_RESIZE_VOLUME) failed: %d (%s)\n", errno, strerror(errno));
+                  return 1;
+              }
+              sync();
+              if (statfs(mnt, &sf) == 0) {
+                  uint64_t new_bytes = (uint64_t)sf.f_blocks * (uint64_t)sf.f_bsize;
+                  uint64_t new_free = (uint64_t)sf.f_bfree * (uint64_t)sf.f_bsize;
+                  printf("SUCCESS: new=%llu (%.2f GiB) free=%llu (%.2f GiB)\n",
+                         (unsigned long long)new_bytes, new_bytes / 1073741824.0,
+                         (unsigned long long)new_free, new_free / 1073741824.0);
+              }
+              return 0;
+          }
+          CEOF
+
+          "$CLANG" -arch arm64 -mios-version-min=16.0 -isysroot "$SDK" -O2 -Wall -Wextra \
+            -o "$CM_BUILD_DIR/hfs-grow" "$CM_BUILD_DIR/hfs-grow.c"
+          codesign -f -s - -i org.relish.hfs-grow "$CM_BUILD_DIR/hfs-grow"
+
+          python3 - "$CM_BUILD_DIR/hfs-grow" <<'PY'
+          import struct, sys
+          magic, cpu, sub = struct.unpack_from("<III", open(sys.argv[1], "rb").read(12))
+          st = sub & 0xff
+          print(f"[OK] hfs-grow: magic={magic:#x} cpu={cpu:#x} subtype={st} (arm64)")
+          assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0
+          PY
+          ls -lh "$CM_BUILD_DIR/hfs-grow"
+          shasum -a 256 "$CM_BUILD_DIR/hfs-grow"
+    artifacts:
+      - hfs-grow
