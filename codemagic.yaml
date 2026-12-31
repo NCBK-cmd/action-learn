@@ -116,16 +116,252 @@ workflows:
     environment:
       xcode: latest
     scripts:
-      - name: Checkout & build relish-userland/ios
+      - name: Checkout, patch wland (GM1925), & build relish-userland/ios
         script: |
           set -euo pipefail
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/relish-userland"
           cd "$CM_BUILD_DIR/relish-userland"
           echo "relish-userland HEAD: $(git rev-parse HEAD)"
+          python3 - "$CM_BUILD_DIR/relish-userland" <<'PYEOF'
+          #!/usr/bin/env python3
+          """
+          GM1925 (OnePlus 7 Pro 5G / guacamoles) Wi-Fi / modem patch for relish-userland/ios/wland:
+            1. rmtfs.c: serve optional OnePlus NVBK partitions /oem/nvbk/static (oem_stanvbk.img)
+               and /oem/nvbk/dynamic (oem_dycnvbk.img) alongside modemst1/2/fsg/fsc, checking fd >= 0
+               on open/iovec and logging oversized alloc requests.
+            2. wland.c: when SMP2P slave-kernel raises ERR-FATAL (bit 0), read SMEM item 611
+               (SMEM_SSR_REASON_MSS0) via 32-bit aligned rd32() and print the modem crash string.
+            3. wlfw.c: support runtime toggle files /var/local/wland.no-hostcap (alongside
+               WLFW_NO_HOSTCAP) and /var/local/wland.bdf (alongside WLFW_BDF) so GM1925 board files
+               (bdwlan.bin vs bdwlan.s0a) and HOST_CAP can be switched on-device without rebuilding.
+
+          Idempotent: safe to run multiple times on the same relish-userland checkout.
+          Usage: python3 patch-wland-gm1925.py <path-to-relish-userland>
+          """
+          import pathlib
+          import sys
+
+          def patch_rmtfs(p: pathlib.Path) -> None:
+              src = p.read_text(encoding="utf-8")
+              if "/oem/nvbk/static" in src:
+                  print("[rmtfs.c] already patched")
+                  return
+
+              old_parts = """static const struct { const char *path, *file; } parts[] = {
+          \t{ "/boot/modem_fs1", "modemst1.img" },
+          \t{ "/boot/modem_fs2", "modemst2.img" },
+          \t{ "/boot/modem_fsg", "fsg.img" },
+          \t{ "/boot/modem_fsc", "fsc.img" },
+          };
+          #define NPARTS (sizeof(parts) / sizeof(parts[0]))
+          static int fds[NPARTS] = { -1, -1, -1, -1 };"""
+
+              new_parts = """static const struct { const char *path, *file; int optional; } parts[] = {
+          \t{ "/boot/modem_fs1", "modemst1.img", 0 },
+          \t{ "/boot/modem_fs2", "modemst2.img", 0 },
+          \t{ "/boot/modem_fsg", "fsg.img", 0 },
+          \t{ "/boot/modem_fsc", "fsc.img", 0 },
+          \t/* GM1925 (OnePlus 7 Pro 5G): modem opens OEM static/dynamic NVBK at boot */
+          \t{ "/oem/nvbk/static", "oem_stanvbk.img", 1 },
+          \t{ "/oem/nvbk/dynamic", "oem_dycnvbk.img", 1 },
+          };
+          #define NPARTS (sizeof(parts) / sizeof(parts[0]))
+          static int fds[NPARTS] = { -1, -1, -1, -1, -1, -1 };"""
+
+              assert old_parts in src, "rmtfs.c: parts[] block not found"
+              src = src.replace(old_parts, new_parts, 1)
+
+              old_init = """\tfor (unsigned i = 0; i < NPARTS; i++) {
+          \t\tchar p[128];
+          \t\tsnprintf(p, sizeof(p), RMTFS_DIR "/%s", parts[i].file);
+          \t\tfds[i] = open(p, O_RDWR);
+          \t\tif (fds[i] < 0) {
+          \t\t\tprintf("rmtfs: %s: %s\\n", p, strerror(errno));
+          \t\t\treturn -1;
+          \t\t}
+          \t}"""
+
+              new_init = """\tfor (unsigned i = 0; i < NPARTS; i++) {
+          \t\tchar p[128];
+          \t\tsnprintf(p, sizeof(p), RMTFS_DIR "/%s", parts[i].file);
+          \t\tfds[i] = open(p, O_RDWR);
+          \t\tif (fds[i] < 0) {
+          \t\t\tif (parts[i].optional) {
+          \t\t\t\tprintf("rmtfs: %s: %s (optional, skipped)\\n", p, strerror(errno));
+          \t\t\t\tcontinue;
+          \t\t\t}
+          \t\t\tprintf("rmtfs: %s: %s\\n", p, strerror(errno));
+          \t\t\treturn -1;
+          \t\t}
+          \t}"""
+
+              assert old_init in src, "rmtfs.c: rmtfs_init open loop not found"
+              src = src.replace(old_init, new_init, 1)
+
+              old_iov = """\tif (caller < 1 || caller > NPARTS)
+          \t\treturn -1;
+          \tint fd = fds[caller - 1];"""
+
+              new_iov = """\tif (caller < 1 || caller > NPARTS || fds[caller - 1] < 0)
+          \t\treturn -1;
+          \tint fd = fds[caller - 1];"""
+
+              assert old_iov in src, "rmtfs.c: iovec guard not found"
+              src = src.replace(old_iov, new_iov, 1)
+
+              old_open = """\t\tunsigned i;
+          \t\tfor (i = 0; i < NPARTS; i++)
+          \t\t\tif (!strcmp(path, parts[i].path))
+          \t\t\t\tbreak;
+          \t\tprintf("rmtfs: open \\"%s\\" -> %d\\n", path, i < NPARTS ? (int)i + 1 : -1);
+          \t\tif (i < NPARTS) {
+          \t\t\tqmi_tlv_result(&q, 0, 0);
+          \t\t\tqmi_tlv_u32(&q, 0x10, i + 1);
+          \t\t} else {
+          \t\t\tqmi_tlv_result(&q, 1, 3);
+          \t\t}"""
+
+              new_open = """\t\tunsigned i;
+          \t\tfor (i = 0; i < NPARTS; i++)
+          \t\t\tif (!strcmp(path, parts[i].path))
+          \t\t\t\tbreak;
+          \t\tint ok = (i < NPARTS && fds[i] >= 0);
+          \t\tprintf("rmtfs: open \\"%s\\" -> %d\\n", path, ok ? (int)i + 1 : -1);
+          \t\tif (ok) {
+          \t\t\tqmi_tlv_result(&q, 0, 0);
+          \t\t\tqmi_tlv_u32(&q, 0x10, i + 1);
+          \t\t} else {
+          \t\t\tqmi_tlv_result(&q, 1, 3);
+          \t\t}"""
+
+              assert old_open in src, "rmtfs.c: RMTFS_OPEN block not found"
+              src = src.replace(old_open, new_open, 1)
+
+              old_alloc = """\t\tif (size <= BUF_SIZE) {
+          \t\t\tqmi_tlv_result(&q, 0, 0);
+          \t\t\tqmi_tlv_u64(&q, 0x10, buf_pa);
+          \t\t} else {
+          \t\t\tqmi_tlv_result(&q, 1, 3);
+          \t\t}"""
+
+              new_alloc = """\t\tif (size <= BUF_SIZE) {
+          \t\t\tqmi_tlv_result(&q, 0, 0);
+          \t\t\tqmi_tlv_u64(&q, 0x10, buf_pa);
+          \t\t} else {
+          \t\t\tprintf("rmtfs: alloc %u bytes exceeds BUF_SIZE %u for %u\\n", size, BUF_SIZE, caller);
+          \t\t\tqmi_tlv_result(&q, 1, 3);
+          \t\t}"""
+
+              assert old_alloc in src, "rmtfs.c: RMTFS_ALLOC_BUFF block not found"
+              src = src.replace(old_alloc, new_alloc, 1)
+
+              p.write_text(src, encoding="utf-8", newline="\n")
+              print("[rmtfs.c] patched successfully")
+
+
+          def patch_wland(p: pathlib.Path) -> None:
+              src = p.read_text(encoding="utf-8")
+              if "modem crash reason (smem 611" in src:
+                  print("[wland.c] already patched")
+                  return
+
+              old_smp2p = """\tif (smp2p_in_value("slave-kernel", &v) == 0 && v != modem_state) {
+          \t\tprintf("[%6llu] smp2p: modem state %x%s%s%s%s\\n", (unsigned long long)link_ms(), v, v & 1 ? " ERR-FATAL" : "", v & 2 ? " ready" : "",
+          \t\t       v & 4 ? " handover" : "", v & 8 ? " stop-ack" : "");
+          \t\tmodem_state = v;
+          \t}"""
+
+              new_smp2p = """\tif (smp2p_in_value("slave-kernel", &v) == 0 && v != modem_state) {
+          \t\tprintf("[%6llu] smp2p: modem state %x%s%s%s%s\\n", (unsigned long long)link_ms(), v, v & 1 ? " ERR-FATAL" : "", v & 2 ? " ready" : "",
+          \t\t       v & 4 ? " handover" : "", v & 8 ? " stop-ack" : "");
+          \t\tif ((v & 1) && (modem_state == 0xffffffff || !(modem_state & 1))) {
+          \t\t\tuint64_t rpa;
+          \t\t\tuint32_t rsz;
+          \t\t\tif (smem_get(SMEM_HOST_MODEM, 611, &rpa, &rsz) == 0 && rsz > 0) {
+          \t\t\t\tchar msg[257];
+          \t\t\t\tuint32_t n = rsz < 256 ? rsz : 256;
+          \t\t\t\tfor (uint32_t k = 0; k < n; k += 4) {
+          \t\t\t\t\tuint32_t w = rd32(rpa + k);
+          \t\t\t\t\tuint32_t rem = n - k;
+          \t\t\t\t\tmemcpy(msg + k, &w, rem < 4 ? rem : 4);
+          \t\t\t\t}
+          \t\t\t\tmsg[n] = '\\0';
+          \t\t\t\tfor (uint32_t k = 0; k < n && msg[k]; k++)
+          \t\t\t\t\tif ((unsigned char)msg[k] < 0x20 || (unsigned char)msg[k] > 0x7e)
+          \t\t\t\t\t\tmsg[k] = ' ';
+          \t\t\t\tprintf("smp2p: modem crash reason (smem 611, %u B): %s\\n", rsz, msg);
+          \t\t\t} else {
+          \t\t\t\tprintf("smp2p: modem crash reason (smem 611): unavailable\\n");
+          \t\t\t}
+          \t\t}
+          \t\tmodem_state = v;
+          \t}"""
+
+              assert old_smp2p in src, "wland.c: smp2p_service ERR-FATAL block not found"
+              src = src.replace(old_smp2p, new_smp2p, 1)
+
+              p.write_text(src, encoding="utf-8", newline="\n")
+              print("[wland.c] patched successfully")
+
+
+          def patch_wlfw(p: pathlib.Path) -> None:
+              src = p.read_text(encoding="utf-8")
+              if "/var/local/wland.bdf" in src:
+                  print("[wlfw.c] already patched")
+                  return
+
+              old_hc = """\t\tif (!getenv("WLFW_NO_HOSTCAP")) {\t/* downstream icnss never sends it */"""
+              new_hc = """\t\tif (!getenv("WLFW_NO_HOSTCAP") && access("/var/local/wland.no-hostcap", F_OK) != 0) {\t/* downstream icnss never sends it */"""
+              assert old_hc in src, "wlfw.c: WLFW_NO_HOSTCAP line not found"
+              src = src.replace(old_hc, new_hc, 1)
+
+              old_bdf = """\t\tconst char *be = getenv("WLFW_BDF");\t\t/* a name in BDF_DIR, or an absolute path */
+          \t\tsnprintf(bdf_env, sizeof(bdf_env), be && be[0] == '/' ? "%s" : BDF_DIR "/%s", be ? be : "-");"""
+
+              new_bdf = """\t\tchar bdf_file[64] = { 0 };
+          \t\tconst char *be = getenv("WLFW_BDF");\t\t/* a name in BDF_DIR, or an absolute path */
+          \t\tif (!be || !be[0]) {
+          \t\t\tFILE *bf = fopen("/var/local/wland.bdf", "r");
+          \t\t\tif (bf) {
+          \t\t\t\tif (fgets(bdf_file, sizeof(bdf_file), bf)) {
+          \t\t\t\t\tsize_t bl = strlen(bdf_file);
+          \t\t\t\t\twhile (bl && (bdf_file[bl - 1] == '\\n' || bdf_file[bl - 1] == '\\r' || bdf_file[bl - 1] == ' '))
+          \t\t\t\t\t\tbdf_file[--bl] = '\\0';
+          \t\t\t\t\tif (bl)
+          \t\t\t\t\t\tbe = bdf_file;
+          \t\t\t\t}
+          \t\t\t\tfclose(bf);
+          \t\t\t}
+          \t\t}
+          \t\tsnprintf(bdf_env, sizeof(bdf_env), be && be[0] == '/' ? "%s" : BDF_DIR "/%s", be ? be : "-");"""
+
+              assert old_bdf in src, "wlfw.c: WLFW_BDF block not found"
+              src = src.replace(old_bdf, new_bdf, 1)
+
+              p.write_text(src, encoding="utf-8", newline="\n")
+              print("[wlfw.c] patched successfully")
+
+
+          def main() -> None:
+              if len(sys.argv) != 2:
+                  raise SystemExit(f"Usage: {sys.argv[0]} <path-to-relish-userland>")
+              root = pathlib.Path(sys.argv[1]) / "ios" / "wland"
+              assert root.is_dir(), f"wland dir not found: {root}"
+              patch_rmtfs(root / "rmtfs.c")
+              patch_wland(root / "wland.c")
+              patch_wlfw(root / "wlfw.c")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          git diff --stat
           sh ios/build.sh 2>&1 | tee "$CM_BUILD_DIR/userland-ios-build.log"
+          cp ios/out/wland "$CM_BUILD_DIR/wland-gm1925"
           tar -czf "$CM_BUILD_DIR/relish-userland-ios-out.tar.gz" -C ios out
-          ls -lh "$CM_BUILD_DIR/relish-userland-ios-out.tar.gz"
+          ls -lh "$CM_BUILD_DIR/wland-gm1925" "$CM_BUILD_DIR/relish-userland-ios-out.tar.gz"
     artifacts:
+      - wland-gm1925
       - relish-userland-ios-out.tar.gz
       - userland-ios-build.log
 
@@ -160,54 +396,16 @@ workflows:
           UL="$WS/relish/relish-userland"
           UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
 
-          # 1) UniXNU + drivers/AdrenoMetal (unshallow so we can checkout BASE_SHA or newest ABI-matching commit)
+          # 1) UniXNU + drivers/AdrenoMetal
           git clone --depth 1 --recurse-submodules https://github.com/UniXNU/UniXNU.git "$UNIXNU"
           PATCH="$(ls -1 "$GPU"/patches/frontend/adrenometal-local-*.diff | tail -n 1)"
           BASE_SHA="$(sed -n 's/.*AdrenoMetal at \([0-9a-f]\{40\}\).*/\1/p' "$PATCH" | head -n 1 || true)"
-          git -C "$UNIXNU/drivers/AdrenoMetal" fetch --unshallow 2>/dev/null || git -C "$UNIXNU/drivers/AdrenoMetal" fetch origin 2>/dev/null || true
-          if [ -n "$BASE_SHA" ] && git -C "$UNIXNU/drivers/AdrenoMetal" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+          if [ -n "$BASE_SHA" ] && git -C "$UNIXNU/drivers/AdrenoMetal" fetch --depth 1 origin "$BASE_SHA" 2>/dev/null; then
             echo "Found AdrenoMetal base $BASE_SHA — checking out and applying $PATCH"
             git -C "$UNIXNU/drivers/AdrenoMetal" checkout -q "$BASE_SHA"
             git -C "$UNIXNU/drivers/AdrenoMetal" apply "$PATCH"
           else
-            echo "AdrenoMetal base $BASE_SHA not on remote; searching history for ABI-matching commit..."
-            MATCH_SHA="$(python3 - "$UNIXNU/drivers/AdrenoMetal" <<'PYFIND'
-          import subprocess, sys
-          repo = sys.argv[1]
-          revs = subprocess.check_output(["git", "-C", repo, "rev-list", "-n", "120", "HEAD"], text=True).splitlines()
-          for rev in revs:
-              try:
-                  hdr = subprocess.check_output(["git", "-C", repo, "show", f"{rev}:bridge/NativeMetalObjects.h"], text=True, stderr=subprocess.DEVNULL)
-              except subprocess.CalledProcessError:
-                  continue
-              idx = hdr.find("nmb_command_buffer_on_completed")
-              if idx < 0:
-                  continue
-              lp = hdr.find("(", idx)
-              if lp < 0:
-                  continue
-              depth, j = 1, lp + 1
-              while depth and j < len(hdr):
-                  depth += hdr[j] == "("
-                  depth -= hdr[j] == ")"
-                  j += 1
-              ps = hdr[lp + 1 : j - 1].strip()
-              argc, d = (0, 0) if (not ps or ps == "void") else (1, 0)
-              for ch in ps:
-                  if ch == "," and d == 0: argc += 1
-                  elif ch == "(": d += 1
-                  elif ch == ")": d -= 1
-              if argc == 2:
-                  print(rev)
-                  break
-          PYFIND
-          )"
-            if [ -n "$MATCH_SHA" ]; then
-              echo "Using ABI-matching AdrenoMetal commit $MATCH_SHA"
-              git -C "$UNIXNU/drivers/AdrenoMetal" checkout -q "$MATCH_SHA"
-            else
-              echo "No 2-arg commit found; using HEAD $(git -C "$UNIXNU/drivers/AdrenoMetal" rev-parse --short HEAD)"
-            fi
+            echo "AdrenoMetal base $BASE_SHA not on remote; using HEAD $(git -C "$UNIXNU/drivers/AdrenoMetal" rev-parse --short HEAD) with Build #7 fixes."
           fi
 
           # 2) Mesa 85fda3b3 + UniXNU's 8 patches + relish-userland turnip patches
@@ -235,7 +433,11 @@ workflows:
           git -C "$M2V_DIR" fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
           git -C "$M2V_DIR" checkout -q FETCH_HEAD
 
-          # 4) Build #7 fixes
+          # 4) Build #7 fixes:
+          #    - Disable iPadOS 24A446 QuartzCore vm_write & 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm
+          #    - Sync & audit ALL ~237 nmb_* C/Rust FFI signatures (nmb_device_open_with_worker_start + 3-arg nmb_heap_new_texture)
+          #    - Wire REAL Function::air_bitcode(&self) in metal2vulkan @ 720ef1ce (activates native AIR->NIR->ir3!)
+          #    - Add LinkedFunction::with_specialized_name if missing
           python3 - "$UNIXNU" "$GPU" "$M2V_DIR" <<'PY'
           import pathlib, re, sys
 
@@ -246,7 +448,7 @@ workflows:
               src = re.sub(r"//[^\n]*", " ", src)
               return re.sub(r"#[^\n]*", " ", src)
 
-          def parse_c_decls(hdr: pathlib.Path) -> dict[str, tuple[int, str]]:
+          def parse_c_decls(hdr: pathlib.Path) -> dict[str, int]:
               src = strip_c(hdr.read_text(encoding="utf-8", errors="replace"))
               decls = {}
               for m in re.finditer(r"\b(nmb_\w+)\s*\(", src):
@@ -271,10 +473,10 @@ workflows:
                           if ch == "," and d == 0: argc += 1
                           elif ch == "(": d += 1
                           elif ch == ")": d -= 1
-                  decls.setdefault(name, (argc, " ".join(ps.split())))
+                  decls.setdefault(name, argc)
               return decls
 
-          def parse_rs_defs(rs: str) -> dict[str, tuple[int, str]]:
+          def parse_rs_defs(rs: str) -> dict[str, int]:
               defs = {}
               for m in re.finditer(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nmb_\w+)\s*\(', rs):
                   depth, j = 1, m.end()
@@ -284,7 +486,7 @@ workflows:
                       j += 1
                   raw = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", rs[m.end() : j - 1]), flags=re.S).strip()
                   if not raw:
-                      defs[m.group(1)] = (0, "")
+                      defs[m.group(1)] = 0
                   else:
                       parts, cur, d = [], [], 0
                       for ch in raw:
@@ -298,7 +500,7 @@ workflows:
                               cur.append(ch)
                       p = "".join(cur).strip()
                       if p: parts.append(p)
-                      defs[m.group(1)] = (len(parts), ", ".join(" ".join(x.split()) for x in parts))
+                      defs[m.group(1)] = len(parts)
               return defs
 
           # [1/4] Disable iPadOS 24A446 QuartzCore vm_write + 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm
@@ -340,7 +542,7 @@ workflows:
               rs_text = rs_text[: end_fn + 2] + wrap + rs_text[end_fn + 2 :]
               changed = True
               print("  -> Added nmb_device_open_with_worker_start to nmb.rs")
-          if c_decls.get("nmb_heap_new_texture", (None,))[0] == 3 and rs_defs.get("nmb_heap_new_texture", (None,))[0] == 4:
+          if c_decls.get("nmb_heap_new_texture") == 3 and rs_defs.get("nmb_heap_new_texture") == 4:
               pat = re.compile(
                   r'(pub\s+unsafe\s+extern\s+"C"\s+fn\s+nmb_heap_new_texture\s*\(\s*h:\s*\*const\s+NmbHeap\s*,\s*d:\s*\*const\s+NmbTextureDescriptor\s*,\s*offset:\s*u64\s*),\s*alias_reused:\s*\*mut\s+bool\s*,?\s*(\)\s*->\s*\*mut\s+NmbTexture\s*\{)',
                   re.S,
@@ -352,10 +554,10 @@ workflows:
           if changed:
               nmb_rs.write_text(rs_text, encoding="utf-8")
               rs_defs = parse_rs_defs(rs_text)
-          bad = [(k, c_decls[k], rs_defs.get(k)) for k in sorted(c_decls) if rs_defs.get(k, (None,))[0] != c_decls[k][0]]
+          bad = [(k, v, rs_defs.get(k)) for k, v in sorted(c_decls.items()) if rs_defs.get(k) != v]
           if bad:
-              for k, (cv, csig), rv in bad:
-                  print(f"  ABI MISMATCH: {k}: header={cv} ({csig}) | nmb.rs={rv}")
+              for k, cv, rv in bad:
+                  print(f"  ABI MISMATCH: {k}: header={cv} args, nmb.rs={rv}")
               raise SystemExit(1)
           print(f"  -> ABI AUDIT PASSED: {len(c_decls)}/{len(c_decls)} nmb_* match!")
 
