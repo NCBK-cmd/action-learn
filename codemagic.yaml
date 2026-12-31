@@ -800,7 +800,7 @@ workflows:
                       " if(!nt.rotatedBacking)return self;\n"
                       " if(!self.committed){[self noteSurfaceWrite:nt];return self;}\n"
                       " if(_queue) {\n"
-                      "  NBCommandBuffer *turn=(NBCommandBuffer *)[_queue commandBuffer];\n"
+                      "  NBCommandBuffer *turn=(NBCommandBuffer *)[(id<MTLCommandQueue>)_queue commandBuffer];\n"
                       "  if(turn){[turn noteSurfaceWrite:nt];[turn commit];return turn;}\n"
                       " }\n"
                       " return self;\n"
