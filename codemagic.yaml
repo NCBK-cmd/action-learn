@@ -9,7 +9,7 @@ workflows:
       - name: Checkout relish-xnu-sm8150 & show SDK info
         script: |
           set -euo pipefail
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-xnu-sm8150.git "$CM_BUILD_DIR/xnu"
+          git clone --depth 1 --branch main https://github.com/project-relish/relish-xnu-sm8150.git "$CM_BUILD_DIR/xnu"
           cd "$CM_BUILD_DIR/xnu"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
