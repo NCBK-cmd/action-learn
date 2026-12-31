@@ -1087,3 +1087,142 @@ workflows:
           tar -tzvf "$CM_BUILD_DIR/relish-extras-ios.tar.gz"
     artifacts:
       - relish-extras-ios.tar.gz
+
+  build-sbkeep-signd-ios:
+    name: "5. Build sbkeep.dylib + relish-signd (Stocks/Weather/AppStore/Siri)"
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install Go & CMake and checkout repos
+        script: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export PATH="$(brew --prefix)/bin:$PATH"
+          command -v go >/dev/null 2>&1 || brew install go
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          go version
+          cmake --version
+          WS="$CM_BUILD_DIR/ws"
+          mkdir -p "$WS"
+          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$WS/ProjectRelish"
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$WS/relish-userland"
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$WS/relish-shim"
+
+      - name: Build sbkeep.dylib + relish-signd + relishsign.dylib + Apple assets
+        script: |
+          set -euo pipefail
+          export PATH="$(brew --prefix)/bin:$PATH"
+          WS="$CM_BUILD_DIR/ws"
+          SRC_SIGND="$WS/relish-userland/ios/signd"
+          SRC_SBKEEP="$WS/relish-userland/ios/jb/sbkeep.m"
+          LOWER="$WS/relish-shim/tools/pac/lower-macho.py"
+          B="$CM_BUILD_DIR/build-signd"
+          W="$CM_BUILD_DIR/work-signd"
+          OUT="$CM_BUILD_DIR/sbkeep-signd-out"
+          mkdir -p "$B" "$W" "$OUT/apple-assets-v2"
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CLANG="$(xcrun --sdk iphoneos --find clang)"
+
+          echo "=== 1/5 Build sbkeep.dylib (Home Screen stutter fix) ==="
+          "$CLANG" -arch arm64e -mios-version-min=16.0 -isysroot "$SDK" \
+            -O2 -Wall -fobjc-arc -dynamiclib -install_name /usr/lib/sbkeep.dylib \
+            -o "$OUT/sbkeep.dylib" "$SRC_SBKEEP" \
+            -framework Foundation -Wl,-not_for_dyld_shared_cache
+          codesign -f -s - "$OUT/sbkeep.dylib"
+          python3 "$LOWER" "$OUT/sbkeep.dylib"
+          ls -lh "$OUT/sbkeep.dylib"
+
+          echo "=== 2/5 Fetch & patch ipatool/v2@v2.7.0 ==="
+          (cd "$B" && go mod download github.com/majd/ipatool/v2@v2.7.0)
+          mkdir -p "$B/ipatool"
+          cp -R "$(go env GOMODCACHE)/github.com/majd/ipatool/v2@v2.7.0/." "$B/ipatool"
+          chmod -R u+w "$B/ipatool"
+          python3 - "$B/ipatool/pkg/http/constants.go" "Relish/1.0" <<'P'
+          import re, sys
+          t = open(sys.argv[1]).read()
+          n, k = re.subn(r'(DefaultUserAgent\s*=\s*)"[^"]*"', r'\1"%s"' % sys.argv[2], t)
+          assert k == 1, "DefaultUserAgent not found"
+          open(sys.argv[1], "w").write(n)
+          P
+          python3 - "$B/ipatool/internal/sap/machine/machine.go" <<'P'
+          import sys
+          t = open(sys.argv[1]).read()
+          old, new = "if len(hardwareID) == 0 || len(hardwareID) > 20 {", "if len(hardwareID) > 20 {"
+          assert t.count(old) + t.count(new) == 1, "hardwareID check not found"
+          open(sys.argv[1], "w").write(t.replace(old, new))
+          P
+          ! grep -rn "Configurator" --include='*.go' "$B/ipatool/internal/sap" "$B/ipatool/pkg/http"
+          mkdir -p "$B/ipatool/cmd/relish-signd"
+          cp "$SRC_SIGND"/{main,sessions,memory_ios,memory_other}.go "$B/ipatool/cmd/relish-signd/"
+          cp "$SRC_SIGND/sap_sessions.go" "$B/ipatool/internal/sap/relish_sessions.go"
+
+          echo "=== 3/5 Run relish-signd -check on macOS (downloads Apple OS X 10.9 files & verifies live) ==="
+          (cd "$B/ipatool" && go run ./cmd/relish-signd -check)
+          MACCACHE="$HOME/Library/Caches/ipatool/sap/apple-assets-v2"
+          for f in CommerceKit CommerceCore CoreFP CoreFP.icxs; do
+            [ -s "$MACCACHE/$f" ] || { echo "Missing $MACCACHE/$f" >&2; exit 1; }
+            cp "$MACCACHE/$f" "$OUT/apple-assets-v2/$f"
+          done
+          ls -lh "$OUT/apple-assets-v2"
+
+          echo "=== 4/5 Build Unicorn 2.1.4 (x86) static library for iOS arm64 ==="
+          curl -fsSL --retry 3 https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz -o "$W/u.tgz"
+          echo "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4  $W/u.tgz" | shasum -a 256 -c -
+          tar -xzf "$W/u.tgz" -C "$W"
+          patch -d "$W/unicorn-2.1.4" -p1 < "$B/ipatool/tools/patches/unicorn-ios.patch"
+          (
+            export SDKROOT="$SDK" CC="$CLANG" IPHONEOS_DEPLOYMENT_TARGET=16.0 ARCHFLAGS='-arch arm64'
+            cmake -S "$W/unicorn-2.1.4" -B "$W/ub" \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_C_FLAGS='-target arm64-apple-ios16.0' -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF
+            cmake --build "$W/ub" --parallel "$(sysctl -n hw.ncpu)"
+          ) > "$CM_BUILD_DIR/unicorn-ios-build.log" 2>&1 || { tail -40 "$CM_BUILD_DIR/unicorn-ios-build.log"; exit 1; }
+          mkdir -p "$B/unicorn"
+          cp "$W/ub/libunicorn.a" "$B/unicorn/libunicorn.a"
+          ls -lh "$B/unicorn/libunicorn.a"
+
+          echo "=== 5/5 Build relish-signd + relishsign.dylib + roots.pem ==="
+          (
+            cd "$B/ipatool"
+            export SDKROOT="$SDK" CC="$CLANG" IPHONEOS_DEPLOYMENT_TARGET=16.0 GOOS=ios GOARCH=arm64 CGO_ENABLED=1
+            export CGO_LDFLAGS="-Wl,-force_load,$B/unicorn/libunicorn.a -Wl,-export_dynamic"
+            go build -trimpath -ldflags='-s -w' -o "$OUT/relish-signd" ./cmd/relish-signd
+          )
+          cat > "$W/signd.plist" <<'P'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>dynamic-codesigning</key><true/>
+            <key>com.apple.private.security.no-container</key><true/>
+          </dict></plist>
+          P
+          codesign -f -s - -i org.relish.signd --entitlements "$W/signd.plist" "$OUT/relish-signd"
+
+          "$CLANG" -arch arm64e -mios-version-min=16.0 -isysroot "$SDK" \
+            -O2 -Wall -fobjc-arc -dynamiclib -install_name /usr/lib/relishsign.dylib \
+            -o "$OUT/relishsign.dylib" "$SRC_SIGND/relishsign.m" \
+            -framework Foundation -Wl,-not_for_dyld_shared_cache
+          codesign -f -s - "$OUT/relishsign.dylib"
+          python3 "$LOWER" "$OUT/relishsign.dylib"
+
+          security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > "$OUT/roots.pem"
+
+          python3 - "$OUT/relish-signd" "$OUT/relishsign.dylib" "$OUT/sbkeep.dylib" <<'PY'
+          import struct, sys
+          for path in sys.argv[1:]:
+              magic, cpu, sub = struct.unpack_from("<III", open(path, "rb").read(12))
+              st = sub & 0xff
+              print(f"  [OK] {path}: magic={magic:#x} cpu={cpu:#x} subtype={st} ({'arm64e' if st==2 else 'arm64'})")
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and st != 2, f"Bad Mach-O arch/PAC in {path}!"
+          PY
+
+          tar -czf "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz" -C "$CM_BUILD_DIR" sbkeep-signd-out
+          ls -lh "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz"
+          shasum -a 256 "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz"
+    artifacts:
+      - relish-sbkeep-signd.tar.gz
+      - unicorn-ios-build.log
