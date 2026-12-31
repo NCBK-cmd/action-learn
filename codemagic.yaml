@@ -461,6 +461,10 @@ workflows:
               return src.sample(s, uv);
           }
           METALEOF
+          if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Metal Toolchain missing — downloading via xcodebuild -downloadComponent MetalToolchain..."
+            xcodebuild -downloadComponent MetalToolchain
+          fi
           xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$ROT_W/rotate_turn_metallib" "$ROT_W/rotate_turn.metal"
           (cd "$ROT_W" && xxd -i rotate_turn_metallib > "$UNIXNU/drivers/AdrenoMetal/rotate_turn_metallib.h")
           ls -lh "$UNIXNU/drivers/AdrenoMetal/rotate_turn_metallib.h"
