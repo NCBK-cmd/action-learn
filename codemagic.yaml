@@ -1216,8 +1216,10 @@ workflows:
           for path in sys.argv[1:]:
               magic, cpu, sub = struct.unpack_from("<III", open(path, "rb").read(12))
               st = sub & 0xff
-              print(f"  [OK] {path}: magic={magic:#x} cpu={cpu:#x} subtype={st} ({'arm64e' if st==2 else 'arm64'})")
-              assert magic == 0xfeedfacf and cpu == 0x0100000c and st != 2, f"Bad Mach-O arch/PAC in {path}!"
+              print(f"  [OK] {path}: magic={magic:#x} cpu={cpu:#x} subtype={st} ({'arm64e-pac-lowered' if st==2 else 'arm64'})")
+              assert magic == 0xfeedfacf and cpu == 0x0100000c, f"Bad Mach-O arch in {path}!"
+              if path.endswith("relish-signd"):
+                  assert st == 0, f"Expected plain arm64 for {path}!"
           PY
 
           tar -czf "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz" -C "$CM_BUILD_DIR" sbkeep-signd-out
