@@ -709,3 +709,75 @@ workflows:
       - gpu-stock-ios27.log
       - gpu-relish-ios27.log
       - gpu-turnip-ios27.log
+
+  build-extras-ios:
+    name: "4. Build Extras (Camera ISP + Relish.app + vtvenus + ksysctl + OIS fw)"
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Checkout ProjectRelish, relish-userland, relish-shim & build extras
+        script: |
+          set -euo pipefail
+          WS="$CM_BUILD_DIR/ws"
+          mkdir -p "$WS" "$CM_BUILD_DIR/extras-out"
+          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$WS/ProjectRelish"
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$WS/relish-userland"
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$WS/relish-shim"
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          LOWER="$WS/relish-shim/tools/pac/lower-macho.py"
+          OUT="$CM_BUILD_DIR/extras-out"
+          mkdir -p "$OUT/camera" "$OUT/app/Relish.app" "$OUT/vtvenus" "$OUT/bin" "$OUT/fw"
+
+          echo "=== 1/5 Camera: ISP.mediacapture + prefs ==="
+          CAM="$WS/relish-userland/ios/camera"
+          W="$CM_BUILD_DIR/work-cam"
+          mkdir -p "$W"
+          xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$W/camera_gpu_metallib" "$CAM/camera_gpu.metal"
+          (cd "$W" && xxd -i camera_gpu_metallib > camera_gpu_metallib.h)
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -I"$W" -isysroot "$SDK"             -O3 -Wall -Wno-unused-function -bundle             -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface             -framework Metal -framework Foundation -o "$OUT/camera/ISP.mediacapture"             "$CAM"/{camera_device,camera_pd,camera_isp,synth_camera,camera_source,capture_hooks}.c "$CAM/camera_gpu.m" -lobjc
+          codesign -f -s - "$OUT/camera/ISP.mediacapture"
+          python3 "$LOWER" "$OUT/camera/ISP.mediacapture"
+          codesign --verify --strict "$OUT/camera/ISP.mediacapture"
+
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -isysroot "$SDK" -O2 -Wall             -framework CoreFoundation -o "$OUT/bin/prefs" "$WS/relish-userland/ios/jb/prefs.c"
+          codesign -f -s - "$OUT/bin/prefs"
+          python3 "$LOWER" "$OUT/bin/prefs"
+          codesign --verify --strict "$OUT/bin/prefs"
+
+          echo "=== 2/5 Camera OIS/AF lens firmware (lc898124-so2820.fw) ==="
+          for url in             "https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8150/lineage-22.2/drivers/media/platform/msm/camera_8150_op/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8150/lineage-21/drivers/media/platform/msm/camera_8150_op/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8150/lineage-21/techpack/camera/drivers/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sm8150/oneplus/SM8150_R_11.0/techpack/camera/drivers/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sm8150/oneplus/SM8150_Q_10.0/drivers/media/platform/msm/camera_8150_op/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"; do
+            if curl -fsSL -o "$W/LC898124EP3_Code_0_1_2_2_0_0.h" "$url"; then
+              echo "Fetched OIS header from $url"
+              python3 "$WS/ProjectRelish/scripts/ios/lc898124-fw.py" "$W/LC898124EP3_Code_0_1_2_2_0_0.h" "$OUT/fw/lc898124-so2820.fw"
+              break
+            fi
+          done
+
+          echo "=== 3/5 Relish.app + relish-settingsd ==="
+          U="$WS/relish-userland/ios"
+          CC_ARM64="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall"
+          A="$OUT/app/Relish.app"
+          $CC_ARM64 -fobjc-arc -o "$A/Relish" "$U/settings/main.m" -framework UIKit -framework Foundation
+          cp "$U/settings/Info.plist" "$U/settings/AppIcon60x60@2x.png" "$U/settings/AppIcon60x60@3x.png" "$A/"
+          codesign -f -s - --entitlements "$U/settings/entitlements.plist" "$A"
+          $CC_ARM64 -o "$OUT/bin/relish-settingsd" "$U/settings/relish-settingsd.c"
+          codesign -f -s - "$OUT/bin/relish-settingsd"
+
+          echo "=== 4/5 Hardware video decode (vtvenus) ==="
+          LOWER_MACHO="$LOWER" sh "$WS/ProjectRelish/scripts/ios/vtvenus-build.sh"
+          cp "$WS/build/vtvenus/"* "$OUT/vtvenus/"
+
+          echo "=== 5/5 ksysctl (/usr/sbin/sysctl) ==="
+          xcrun --sdk iphoneos clang -arch arm64e -mios-version-min=17.0 -isysroot "$SDK" -O2 -Wall             "$WS/ProjectRelish/scripts/ios/ksysctl.c" -o "$OUT/bin/sysctl"
+          codesign -f -s - "$OUT/bin/sysctl"
+          python3 "$LOWER" "$OUT/bin/sysctl"
+          codesign --verify --strict "$OUT/bin/sysctl"
+
+          tar -czf "$CM_BUILD_DIR/relish-extras-ios.tar.gz" -C "$CM_BUILD_DIR" extras-out
+          ls -lh "$CM_BUILD_DIR/relish-extras-ios.tar.gz"
+          tar -tzvf "$CM_BUILD_DIR/relish-extras-ios.tar.gz"
+    artifacts:
+      - relish-extras-ios.tar.gz
