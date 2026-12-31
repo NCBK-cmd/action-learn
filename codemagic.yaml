@@ -726,6 +726,7 @@ workflows:
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$WS/relish-userland"
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$WS/relish-shim"
 
+          xcodebuild -downloadComponent MetalToolchain
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           LOWER="$WS/relish-shim/tools/pac/lower-macho.py"
           OUT="$CM_BUILD_DIR/extras-out"
