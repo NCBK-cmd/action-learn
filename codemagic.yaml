@@ -341,10 +341,38 @@ workflows:
               p.write_text(src, encoding="utf-8", newline="\n")
               print("[wlfw.c] patched successfully (incl. 30s FW READY timeout)")
 
+          def patch_radio(p: pathlib.Path) -> None:
+              src = p.read_text(encoding="utf-8")
+              if "/var/local/wifi-ac" in src:
+                  print("[radio.c] already patched")
+                  return
+              old_ht = """\tif (access("/var/local/wifi-legacy", F_OK) == 0)
+          \t\treturn HT_LEGACY;\t\t\t/* 802.11a and g only, as before 2026-12-28 */"""
+              new_ht = """\tif (access("/var/local/wifi-ac", F_OK) != 0)
+          \t\treturn HT_LEGACY;\t\t\t/* GM1925: stable 802.11a/g default; touch /var/local/wifi-ac to test n/ac */"""
+              assert old_ht in src, "radio.c: wifi-legacy check not found"
+              src = src.replace(old_ht, new_ht, 1)
+              p.write_text(src, encoding="utf-8", newline="\n")
+              print("[radio.c] patched successfully (GM1925 stable 802.11a/g default, opt-in /var/local/wifi-ac)")
+
+          def patch_bridge(p: pathlib.Path) -> None:
+              src = p.read_text(encoding="utf-8")
+              if "/var/local/wifi-privmac" in src:
+                  print("[bridge.c] already patched")
+                  return
+              old_pm = "\tradio_set_address(j->private_address ? j->address : NULL);"
+              new_pm = '\tradio_set_address((j->private_address && access("/var/local/wifi-privmac", F_OK) == 0) ? j->address : NULL);'
+              assert old_pm in src, "bridge.c: radio_set_address line not found"
+              src = src.replace(old_pm, new_pm, 1)
+              p.write_text(src, encoding="utf-8", newline="\n")
+              print("[bridge.c] patched successfully (GM1925 stable factory MAC default, opt-in /var/local/wifi-privmac)")
+
           root = pathlib.Path(sys.argv[1]) / "ios" / "wland"
           patch_rmtfs(root / "rmtfs.c")
           patch_wland(root / "wland.c")
           patch_wlfw(root / "wlfw.c")
+          patch_radio(root / "radio.c")
+          patch_bridge(root / "bridge.c")
           PYEOF
 
           git diff --stat
@@ -374,9 +402,9 @@ workflows:
               print(f"[OK] {path}: magic={magic:#x} cpu={cpu:#x} subtype={st} size={len(data)}")
               assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0, f"Bad Mach-O arch in {path}"
               if path.endswith("wland-gm1925"):
-                  for s in (b"/oem/nvbk/static", b"/var/local/wland.bdf", b"/var/local/wland.no-hostcap", b"modem crash reason (smem 611"):
+                  for s in (b"/oem/nvbk/static", b"/var/local/wland.bdf", b"/var/local/wland.no-hostcap", b"modem crash reason (smem 611", b"/var/local/wifi-ac", b"/var/local/wifi-privmac"):
                       assert s in data, f"Missing GM1925 patch string {s!r} in wland-gm1925!"
-                  print("  -> GM1925 NVBK/BDF/SMEM611 patch strings verified!")
+                  print("  -> GM1925 NVBK/BDF/SMEM611/30s/legacy/stable-MAC patch strings verified!")
           PY
           shasum -a 256 "$CM_BUILD_DIR/wland-gm1925" "$CM_BUILD_DIR/slpid"
     artifacts:
