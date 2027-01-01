@@ -1,12 +1,12 @@
 workflows:
   build-gm1925-slpid-parallax:
-    name: "Build GM1925 slpid (Parallax Anti-Jitter Patch)"
+    name: "Build GM1925 slpid v2 (Hysteresis Parallax Anti-Jitter)"
     instance_type: mac_mini_m2
     max_build_duration: 15
     environment:
       xcode: latest
     scripts:
-      - name: Checkout relish-userland 1.0, apply GM1925 parallax anti-jitter patch, run fusion-test, build slpid
+      - name: Checkout relish-userland 1.0, apply GM1925 v2 parallax anti-jitter patch, run fusion-test, build slpid
         script: |
           set -euo pipefail
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/relish-userland"
@@ -35,7 +35,7 @@ workflows:
           \tfloat w[3], w_out[3];\t\t/* last rate without the bias (raw & deadbanded/LPF for HID/parallax) */
           \tfloat mag[3], magb[3], magr;\t/* raw field, hard-iron offset, field strength */
           \tint level;\t\t\t/* the offset: 0 none, 1 the DSP's or an old one, 2 fitted in this run */
-          \tbool have_acc, have_q, have_q9, have_mag, have_bias, new_fit;"""
+          \tbool have_acc, have_q, have_q9, have_mag, have_bias, new_fit, q6_moving;"""
 
           assert old_struct in fus, "old_struct not found"
           fus = fus.replace(old_struct, new_struct, 1)
@@ -86,6 +86,7 @@ workflows:
           new_gyro_block = """\tif (!f->have_q) {
           \t\tfus_tilt(f->up, f->q6);
           \t\tmemcpy(f->q6_out, f->q6, sizeof(f->q6_out));
+          \t\tf->q6_moving = false;
           \t\tf->have_q = true;
           \t}
           \t/* at rest the gyro reads its own bias (tighter gate prevents slow hand tilt from poisoning bias) */
@@ -106,22 +107,22 @@ workflows:
           \t\tf->still_w[i] += (f->still > 0 ? fminf(1, dt / 0.5f) : 1) * d[i];
           \t\tf->w[i] = g[i] - f->bias[i];
           \t}
-          \t/* soft deadband + light EMA on gyro output (kills stationary LSB noise & micro-tremor) */
+          \t/* soft deadband + smooth EMA on gyro output (kills stationary LSB noise & light-grip tremor) */
           \tconst float wn = fus_len(f->w);
-          \tconst float w_dz = 0.012f;\t\t/* ~0.69 deg/s */
+          \tconst float w_dz = 0.025f;\t\t/* ~1.43 deg/s */
           \tconst float w_scale = wn > w_dz ? (wn - w_dz) / wn : 0.0f;
-          \tconst float w_alpha = dt > 0 ? 1.0f - expf(-dt / 0.04f) : 1.0f;
+          \tconst float w_alpha = dt > 0 ? 1.0f - expf(-dt / 0.06f) : 1.0f;
           \tfor (int i = 0; i < 3; i++) {
           \t\tconst float wd = f->w[i] * w_scale;
           \t\tf->w_out[i] = (w_scale == 0.0f && fabsf(f->w_out[i]) < 0.002f) ? 0.0f : f->w_out[i] + w_alpha * (wd - f->w_out[i]);
           \t}
           \t/* gravity corrects the tilt, only while the phone is not being pushed about */
-          \tconst float kp = f->have_acc && fabsf(an - 1) < 0.15f ? (w_scale == 0.0f ? 0.5f : 1.0f) : 0;
+          \tconst float kp = f->have_acc && fabsf(an - 1) < 0.15f ? 1.0f : 0;
           \tfor (int which = 0; which < 2; which++) {
           \t\tfloat *q = which ? f->q9 : f->q6, R[3][3], e[3];
           \t\tif (which && !f->have_q9)
           \t\t\tcontinue;
-          \t\tfus_turn(q, w_scale == 0.0f ? f->w_out : f->w, dt);
+          \t\tfus_turn(q, f->w, dt);
           \t\t/* the accelerometer's sample belongs to the attitude after the turn */
           \t\tfus_mat(q, R);
           \t\tconst float *v = R[2], *a = f->up;
@@ -130,7 +131,7 @@ workflows:
           \t\te[2] = kp * (a[0] * v[1] - a[1] * v[0]);
           \t\tfus_turn(q, e, dt);
           \t}
-          \t/* smooth 6-axis output quaternion with angular deadband for Home/Lock Screen parallax */
+          \t/* hysteresis angular lock + 150 ms NLERP smoothing on 6-axis parallax output quaternion */
           \t{
           \t\tconst float dot = f->q6_out[0] * f->q6[0] + f->q6_out[1] * f->q6[1] + f->q6_out[2] * f->q6[2] + f->q6_out[3] * f->q6[3];
           \t\tconst float sign = dot < 0 ? -1.0f : 1.0f;
@@ -140,8 +141,14 @@ workflows:
           \t\t\td2 += di * di;
           \t\t}
           \t\tconst float ang = 2.0f * sqrtf(d2);
-          \t\tif (ang > 0.0052f || w_scale > 0.0f) {\t\t/* > 0.30 deg or actively turning */
-          \t\t\tconst float qa = dt > 0 ? 1.0f - expf(-dt / 0.08f) : 1.0f;
+          \t\tif (!f->q6_moving) {
+          \t\t\tif (ang > 0.0140f || wn > 0.08f)\t\t/* unlock at > 0.80 deg tilt or > 4.6 deg/s turn */
+          \t\t\t\tf->q6_moving = true;
+          \t\t} else if (ang < 0.0020f && w_scale == 0.0f) {\t\t/* re-lock once settled within 0.11 deg */
+          \t\t\tf->q6_moving = false;
+          \t\t}
+          \t\tif (f->q6_moving) {
+          \t\t\tconst float qa = dt > 0 ? 1.0f - expf(-dt / 0.15f) : 1.0f;
           \t\t\tfloat nq[4], s = 0;
           \t\t\tfor (int i = 0; i < 4; i++) {
           \t\t\t\tnq[i] = f->q6_out[i] + qa * (sign * f->q6[i] - f->q6_out[i]);
@@ -166,7 +173,7 @@ workflows:
           \tfus_put(o + 40, ua, 3);"""
 
           new_rep6 = """\tfus_user(f, f->q6_out, ua);
-          \tif (fus_len(ua) < 0.015f && fus_len(f->w_out) == 0.0f)
+          \tif (!f->q6_moving && fus_len(ua) < 0.025f)
           \t\tmemset(ua, 0, sizeof(ua));
           \tmemset(o, 0, FUS_REPORT6);
           \to[0] = 3;
@@ -210,11 +217,11 @@ workflows:
           \t\tr.kind = 1;
           \t\tfor (int i = 0; i < 3; i++) {
           \t\t\traw[i] = -t->v[i] / 9.80665f;
-          \t\t\tacc_lp[i] = acc_init ? acc_lp[i] + 0.25f * (raw[i] - acc_lp[i]) : raw[i];
+          \t\t\tacc_lp[i] = acc_init ? acc_lp[i] + 0.20f * (raw[i] - acc_lp[i]) : raw[i];
           \t\t\tfloat di = acc_lp[i] - acc_out[i];
           \t\t\td2 += di * di;
           \t\t}
-          \t\tif (!acc_init || d2 > 0.003f * 0.003f) {
+          \t\tif (!acc_init || d2 > 0.005f * 0.005f) {
           \t\t\tmemcpy(acc_out, acc_lp, sizeof(acc_out));
           \t\t\tacc_init = 1;
           \t\t}
@@ -265,7 +272,7 @@ workflows:
           \t\t\tfloat w = want_hz();
           \t\t\tconst int q = motion_quiet && up > 60000;
           \t\t\tif (w > hz)
-          \t\t\t\thigh_until = now + 2000;
+          \t\t\t\thigh_until = now + 5000;
           \t\t\telse if (w < hz && !q && now < high_until)
           \t\t\t\tw = hz;
           \t\t\tif (w != hz || q != quiet) {"""
@@ -273,7 +280,7 @@ workflows:
           assert old_rate in adsp, "old_rate not found"
           adsp = adsp.replace(old_rate, new_rate, 1)
           adsp_p.write_text(adsp, encoding="utf-8")
-          print("[OK] Patched fusion.h & adspd.c")
+          print("[OK] Patched fusion.h & adspd.c (v2)")
           PYEOF
 
           echo "=== 1. Run fusion-test on macOS host ==="
