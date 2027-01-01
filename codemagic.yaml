@@ -326,8 +326,20 @@ workflows:
 
               assert old_bdf in src, "wlfw.c: WLFW_BDF block not found"
               src = src.replace(old_bdf, new_bdf, 1)
+
+              old_fw_wait = """\t\tfor (int t = 0; t < 10000 && !fw_ready; t++)
+          \t\t\tlink_poll(1);
+          \t\tif (!fw_ready) {
+          \t\t\tprintf("wlfw: no FW READY\\n");"""
+              new_fw_wait = """\t\tfor (int t = 0; t < 30000 && !fw_ready; t++)
+          \t\t\tlink_poll(1);
+          \t\tif (!fw_ready) {
+          \t\t\tprintf("wlfw: no FW READY\\n");"""
+              assert old_fw_wait in src, "wlfw.c: 10000ms fw_ready wait loop before no FW READY not found"
+              src = src.replace(old_fw_wait, new_fw_wait, 1)
+
               p.write_text(src, encoding="utf-8", newline="\n")
-              print("[wlfw.c] patched successfully")
+              print("[wlfw.c] patched successfully (incl. 30s FW READY timeout)")
 
           root = pathlib.Path(sys.argv[1]) / "ios" / "wland"
           patch_rmtfs(root / "rmtfs.c")
