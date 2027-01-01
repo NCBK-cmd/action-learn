@@ -1,22 +1,23 @@
 workflows:
-  build-xnu-ios:
-    name: 1. Build XNU Kernel (mach.development.sweet)
+  build-xnu-1-0:
+    name: "1. Build XNU 1.0 Kernel (relish130 / main)"
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
       xcode: latest
     scripts:
-      - name: Checkout relish-xnu-sm8150 & show SDK info
+      - name: Checkout relish-xnu-sm8150 (main) & ProjectRelish
         script: |
           set -euo pipefail
           git clone --depth 1 --branch main https://github.com/project-relish/relish-xnu-sm8150.git "$CM_BUILD_DIR/xnu"
+          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$CM_BUILD_DIR/ProjectRelish"
           cd "$CM_BUILD_DIR/xnu"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk macosx --show-sdk-path
           sysctl -n hw.ncpu
-          echo "relish-xnu-sm8150 HEAD: $(git rev-parse HEAD)"
-          echo "relish-shim testing: $(git ls-remote https://github.com/project-relish/relish-shim.git testing | head -n 1 || true)"
+          echo "relish-xnu-sm8150 (main) HEAD: $(git rev-parse HEAD)"
+          git log -n 3 --oneline
 
       - name: Build bootstrap KERNEL_SDK
         script: |
@@ -77,7 +78,7 @@ workflows:
           fi
           ls -la "$KSDK/usr/local/lib/kernel"
 
-      - name: Compile XNU (DEVELOPMENT_ARM64_SWEET, plain arm64)
+      - name: Compile & Verify XNU 1.0 (DEVELOPMENT_ARM64_SWEET, plain arm64, CPU insn check)
         script: |
           set -euo pipefail
           cd "$CM_BUILD_DIR/xnu"
@@ -93,7 +94,7 @@ workflows:
             MEMORY_SIZE=34359738368 \
             SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=8 \
             RC_DARWIN_KERNEL_VERSION=25.5.0 \
-            2>&1 | tee "$PWD/BUILD/xnu-ios27-build.log"
+            2>&1 | tee "$PWD/BUILD/xnu-ios27-1.0-build.log"
 
           K="$OBJ/DEVELOPMENT_ARM64_SWEET/mach.development.sweet"
           python3 - "$K" <<'PY'
@@ -103,43 +104,34 @@ workflows:
           print(f'kernel cputype={cputype:#x} cpusubtype={sub} ({"arm64e" if sub == 2 else "arm64"})')
           sys.exit(1 if sub == 2 else 0)
           PY
+          if [ -f "$K.unstripped" ]; then
+            sh "$CM_BUILD_DIR/ProjectRelish/scripts/check-cpu-insns.sh" "$K.unstripped"
+          else
+            sh "$CM_BUILD_DIR/ProjectRelish/scripts/check-cpu-insns.sh" "$K"
+          fi
           shasum -a 256 "$K"
+          ls -lh "$K"
     artifacts:
       - xnu/BUILD/obj-ios27/DEVELOPMENT_ARM64_SWEET/mach.development.sweet
-      - xnu/BUILD/obj-ios27/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet
-      - xnu/BUILD/xnu-ios27-build.log
+      - xnu/BUILD/xnu-ios27-1.0-build.log
 
-  build-userland-ios:
-    name: 2. Build Userland (relish-userland-ios-out.tar.gz)
+  build-gm1925-wland-slpid-1-0:
+    name: "2. Build GM1925 wland 1.0 (5GHz AC) + slpid 1.0"
     instance_type: mac_mini_m2
-    max_build_duration: 60
+    max_build_duration: 20
     environment:
       xcode: latest
     scripts:
-      - name: Checkout, patch wland (GM1925), & build relish-userland/ios
+      - name: Checkout relish-userland 1.0, apply GM1925 patch, build wland-gm1925 & slpid
         script: |
           set -euo pipefail
           git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/relish-userland"
           cd "$CM_BUILD_DIR/relish-userland"
           echo "relish-userland HEAD: $(git rev-parse HEAD)"
-          python3 - "$CM_BUILD_DIR/relish-userland" <<'PYEOF'
-          #!/usr/bin/env python3
-          """
-          GM1925 (OnePlus 7 Pro 5G / guacamoles) Wi-Fi / modem patch for relish-userland/ios/wland:
-            1. rmtfs.c: serve optional OnePlus NVBK partitions /oem/nvbk/static (oem_stanvbk.img)
-               and /oem/nvbk/dynamic (oem_dycnvbk.img) alongside modemst1/2/fsg/fsc, checking fd >= 0
-               on open/iovec and logging oversized alloc requests.
-            2. wland.c: when SMP2P slave-kernel raises ERR-FATAL (bit 0), read SMEM item 611
-               (SMEM_SSR_REASON_MSS0) via 32-bit aligned rd32() and print the modem crash string.
-            3. wlfw.c: support runtime toggle files /var/local/wland.no-hostcap (alongside
-               WLFW_NO_HOSTCAP) and /var/local/wland.bdf (alongside WLFW_BDF) so GM1925 board files
-               (bdwlan.bin vs bdwlan.s0a) and HOST_CAP can be switched on-device without rebuilding.
+          git log -n 3 --oneline
 
-          Idempotent: safe to run multiple times on the same relish-userland checkout.
-          Usage: python3 patch-wland-gm1925.py <path-to-relish-userland>
-          """
-          import pathlib
-          import sys
+          python3 - "$CM_BUILD_DIR/relish-userland" <<'PYEOF'
+          import pathlib, sys
 
           def patch_rmtfs(p: pathlib.Path) -> None:
               src = p.read_text(encoding="utf-8")
@@ -258,7 +250,6 @@ workflows:
               p.write_text(src, encoding="utf-8", newline="\n")
               print("[rmtfs.c] patched successfully")
 
-
           def patch_wland(p: pathlib.Path) -> None:
               src = p.read_text(encoding="utf-8")
               if "modem crash reason (smem 611" in src:
@@ -299,10 +290,8 @@ workflows:
 
               assert old_smp2p in src, "wland.c: smp2p_service ERR-FATAL block not found"
               src = src.replace(old_smp2p, new_smp2p, 1)
-
               p.write_text(src, encoding="utf-8", newline="\n")
               print("[wland.c] patched successfully")
-
 
           def patch_wlfw(p: pathlib.Path) -> None:
               src = p.read_text(encoding="utf-8")
@@ -337,1009 +326,47 @@ workflows:
 
               assert old_bdf in src, "wlfw.c: WLFW_BDF block not found"
               src = src.replace(old_bdf, new_bdf, 1)
-
               p.write_text(src, encoding="utf-8", newline="\n")
               print("[wlfw.c] patched successfully")
 
-
-          def main() -> None:
-              if len(sys.argv) != 2:
-                  raise SystemExit(f"Usage: {sys.argv[0]} <path-to-relish-userland>")
-              root = pathlib.Path(sys.argv[1]) / "ios" / "wland"
-              assert root.is_dir(), f"wland dir not found: {root}"
-              patch_rmtfs(root / "rmtfs.c")
-              patch_wland(root / "wland.c")
-              patch_wlfw(root / "wlfw.c")
-
-
-          if __name__ == "__main__":
-              main()
+          root = pathlib.Path(sys.argv[1]) / "ios" / "wland"
+          patch_rmtfs(root / "rmtfs.c")
+          patch_wland(root / "wland.c")
+          patch_wlfw(root / "wlfw.c")
           PYEOF
+
           git diff --stat
-          sh ios/build.sh 2>&1 | tee "$CM_BUILD_DIR/userland-ios-build.log"
-          cp ios/out/wland "$CM_BUILD_DIR/wland-gm1925"
-          tar -czf "$CM_BUILD_DIR/relish-userland-ios-out.tar.gz" -C ios out
-          ls -lh "$CM_BUILD_DIR/wland-gm1925" "$CM_BUILD_DIR/relish-userland-ios-out.tar.gz"
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall -Wextra"
+          mkdir -p ios/out
+
+          echo "=== Building wland-gm1925 (Relish 1.0 + 802.11n/ac 5GHz + GM1925 NVBK) ==="
+          (cd ios/wland && $CC -Wno-unused-parameter -o "$CM_BUILD_DIR/wland-gm1925" \
+            wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
+            tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c dms.c gnss.c mdm.c gps5g.c \
+            -framework IOKit -framework CoreFoundation)
+          codesign -f -s - "$CM_BUILD_DIR/wland-gm1925"
+
+          echo "=== Building slpid (Relish 1.0 with log_cap) ==="
+          (cd ios && $CC -Wno-unused-parameter -DSLPI -Iwland -o "$CM_BUILD_DIR/slpid" \
+            adsp/adspd.c adsp/edge.c wland/smem.c wland/qmi.c wland/pmem.c)
+          codesign -f -s - "$CM_BUILD_DIR/slpid"
+
+          python3 - "$CM_BUILD_DIR/wland-gm1925" "$CM_BUILD_DIR/slpid" <<'PY'
+          import pathlib, struct, sys
+          for path in sys.argv[1:]:
+              data = pathlib.Path(path).read_bytes()
+              magic, cpu, sub = struct.unpack_from("<III", data[:12])
+              st = sub & 0xff
+              print(f"[OK] {path}: magic={magic:#x} cpu={cpu:#x} subtype={st} size={len(data)}")
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0, f"Bad Mach-O arch in {path}"
+              if path.endswith("wland-gm1925"):
+                  for s in (b"/oem/nvbk/static", b"/var/local/wland.bdf", b"/var/local/wland.no-hostcap", b"modem crash reason (smem 611"):
+                      assert s in data, f"Missing GM1925 patch string {s!r} in wland-gm1925!"
+                  print("  -> GM1925 NVBK/BDF/SMEM611 patch strings verified!")
+          PY
+          shasum -a 256 "$CM_BUILD_DIR/wland-gm1925" "$CM_BUILD_DIR/slpid"
     artifacts:
       - wland-gm1925
-      - relish-userland-ios-out.tar.gz
-      - userland-ios-build.log
-
-  build-gpu-ios:
-    name: 3. Build GPU Metal Bundle (Build #9 + Landscape Rotation)
-    instance_type: mac_mini_m2
-    max_build_duration: 120
-    environment:
-      xcode: latest
-    scripts:
-      - name: Checkout repos & install dependencies
-        script: |
-          set -euo pipefail
-          mkdir -p "$CM_BUILD_DIR/ws/relish" "$CM_BUILD_DIR/ws/metal-work" "$CM_BUILD_DIR/ws/ios-sweet-latest/work"
-          git clone --depth 1 --branch main https://github.com/project-relish/relish-gpu.git "$CM_BUILD_DIR/ws/relish/relish-gpu"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$CM_BUILD_DIR/ws/relish/relish-shim"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/ws/relish/relish-userland"
-          brew install llvm bison flex ninja glslang shaderc zstd
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-          fi
-          export PATH="$HOME/.cargo/bin:$(brew --prefix)/bin:$PATH"
-          rustup toolchain install 1.98.0 --component rust-src
-          rustup target add --toolchain 1.98.0 aarch64-apple-ios
-          rustup default 1.98.0
-
-      - name: "Fetch UniXNU, Mesa, and metal2vulkan + Apply Build #7 Fixes"
-        script: |
-          set -euo pipefail
-          WS="$CM_BUILD_DIR/ws"
-          GPU="$WS/relish/relish-gpu"
-          UL="$WS/relish/relish-userland"
-          UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
-
-          # 1) UniXNU + drivers/AdrenoMetal
-          git clone --depth 1 --recurse-submodules https://github.com/UniXNU/UniXNU.git "$UNIXNU"
-          PATCH="$(ls -1 "$GPU"/patches/frontend/adrenometal-local-*.diff | tail -n 1)"
-          BASE_SHA="$(sed -n 's/.*AdrenoMetal at \([0-9a-f]\{40\}\).*/\1/p' "$PATCH" | head -n 1 || true)"
-          if [ -n "$BASE_SHA" ] && git -C "$UNIXNU/drivers/AdrenoMetal" fetch --depth 1 origin "$BASE_SHA" 2>/dev/null; then
-            echo "Found AdrenoMetal base $BASE_SHA — checking out and applying $PATCH"
-            git -C "$UNIXNU/drivers/AdrenoMetal" checkout -q "$BASE_SHA"
-            git -C "$UNIXNU/drivers/AdrenoMetal" apply "$PATCH"
-          else
-            echo "AdrenoMetal base $BASE_SHA not on remote; using HEAD $(git -C "$UNIXNU/drivers/AdrenoMetal" rev-parse --short HEAD) with Build #7 fixes."
-          fi
-
-          # 2) Mesa 85fda3b3 + UniXNU's 8 patches + relish-userland turnip patches
-          MESA_SHA=85fda3b36405bcaea8bffc64aa4f2651dc90770d
-          UNIXNU_PATCH_SHA=453f1a893a923c81c99efc2ca08a4f4bd69312d3
-          MESA_DIR="$WS/metal-work/turnip/mesa"
-          mkdir -p "$MESA_DIR" "$WS/metal-work/turnip/patches"
-          git init -q "$MESA_DIR"
-          git -C "$MESA_DIR" fetch -q --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa "$MESA_SHA"
-          git -C "$MESA_DIR" checkout -q FETCH_HEAD
-          for p in freedreno-tools-nir ir3-darwin-build-id ir3-portable-asm-roundtrip offline-adreno-compiler-probe \
-              turnip-darwin-kmd turnip-graphics-cache-feedback turnip-empty-scissor turnip-builtin-shader-pack; do
-            curl -sfL -o "$WS/metal-work/turnip/patches/$p.patch" \
-              "https://raw.githubusercontent.com/UniXNU/UniXNU/$UNIXNU_PATCH_SHA/patches/mesa/$p.patch"
-            git -C "$MESA_DIR" apply "$WS/metal-work/turnip/patches/$p.patch"
-          done
-          for p in "$UL"/ios/turnip/patches/*.patch; do
-            [ -f "$p" ] && git -C "$MESA_DIR" apply "$p"
-          done
-
-          # 3) steelbrain/metal2vulkan pinned at 720ef1ce
-          M2V_DIR="$WS/metal-work/metal2vulkan"
-          mkdir -p "$M2V_DIR"
-          git init -q "$M2V_DIR"
-          git -C "$M2V_DIR" fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
-          git -C "$M2V_DIR" checkout -q FETCH_HEAD
-
-          # 3.5) Build #9 Landscape Rotation Shader (compiled via Xcode Metal into rotate_turn_metallib.h)
-          ROT_W="$CM_BUILD_DIR/work-rot"
-          mkdir -p "$ROT_W"
-          cat > "$ROT_W/rotate_turn.metal" <<'METALEOF'
-          #include <metal_stdlib>
-          using namespace metal;
-          struct RotateOut {
-              float4 pos [[position]];
-              float2 uv;
-          };
-          vertex RotateOut relish_rotate_vs(uint vid [[vertex_id]]) {
-              float2 uv = float2((vid << 1) & 2, vid & 2);
-              RotateOut o;
-              o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-              o.uv = uv;
-              return o;
-          }
-          fragment float4 relish_rotate_fs(RotateOut in [[stage_in]],
-                                           texture2d<float> src [[texture(0)]],
-                                           sampler s [[sampler(0)]],
-                                           constant uint &mode [[buffer(0)]]) {
-              float2 uv = in.uv;
-              if (mode == 1u)      uv = float2(in.uv.y, 1.0 - in.uv.x);
-              else if (mode == 2u) uv = float2(1.0 - in.uv.x, 1.0 - in.uv.y);
-              else if (mode == 3u) uv = float2(1.0 - in.uv.y, in.uv.x);
-              return src.sample(s, uv);
-          }
-          METALEOF
-          compile_metal() {
-            local out="$1" src="$2"
-            if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
-              xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$out" "$src" && return 0
-            fi
-            for xd in /Applications/Xcode*.app; do
-              [ -d "$xd/Contents/Developer" ] || continue
-              if DEVELOPER_DIR="$xd/Contents/Developer" xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
-                echo "Using pre-installed Metal toolchain from $xd"
-                DEVELOPER_DIR="$xd/Contents/Developer" xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$out" "$src" && return 0
-              fi
-            done
-            echo "Metal Toolchain missing — downloading via xcodebuild -downloadComponent MetalToolchain..."
-            xcodebuild -downloadComponent MetalToolchain || true
-            for _ in 1 2 3 4 5; do
-              if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
-                xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$out" "$src" && return 0
-              fi
-              sleep 3
-            done
-            local dmg
-            dmg="$(find /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain -name '*.dmg' 2>/dev/null | head -n 1 || true)"
-            if [ -n "$dmg" ]; then
-              echo "Mounting downloaded MetalToolchain DMG directly: $dmg"
-              mkdir -p /tmp/mt-mnt
-              hdiutil attach -readonly -nobrowse -mountpoint /tmp/mt-mnt "$dmg"
-              local mbin
-              mbin="$(find /tmp/mt-mnt -path '*/bin/metal' \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
-              echo "Found direct metal binary: $mbin"
-              local sdk
-              sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
-              "$mbin" -isysroot "$sdk" -mios-version-min=16.0 -o "$out" "$src"
-              local rc=$?
-              hdiutil detach /tmp/mt-mnt -quiet || true
-              return "$rc"
-            fi
-            echo "ERROR: Could not locate or mount Metal compiler!" >&2
-            return 1
-          }
-          compile_metal "$ROT_W/rotate_turn_metallib" "$ROT_W/rotate_turn.metal"
-          [ -s "$ROT_W/rotate_turn_metallib" ] || { echo "ERROR: empty rotate_turn_metallib!" >&2; exit 1; }
-          (cd "$ROT_W" && xxd -i rotate_turn_metallib > "$UNIXNU/drivers/AdrenoMetal/rotate_turn_metallib.h")
-          ls -lh "$UNIXNU/drivers/AdrenoMetal/rotate_turn_metallib.h"
-
-          # 4) Build #7 + Build #9 fixes:
-          #    - Disable iPadOS 24A446 QuartzCore vm_write & 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm
-          #    - Sync & audit ALL ~237 nmb_* C/Rust FFI signatures (nmb_device_open_with_worker_start + 3-arg nmb_heap_new_texture)
-          #    - Wire REAL Function::air_bitcode(&self) in metal2vulkan @ 720ef1ce (activates native AIR->NIR->ir3!)
-          #    - Add LinkedFunction::with_specialized_name if missing
-          python3 - "$UNIXNU" "$GPU" "$M2V_DIR" <<'PY'
-          import pathlib, re, sys
-
-          unixnu, gpu, m2v = map(pathlib.Path, sys.argv[1:4])
-
-          def strip_c(src: str) -> str:
-              src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
-              src = re.sub(r"//[^\n]*", " ", src)
-              return re.sub(r"#[^\n]*", " ", src)
-
-          def parse_c_decls(hdr: pathlib.Path) -> dict[str, int]:
-              src = strip_c(hdr.read_text(encoding="utf-8", errors="replace"))
-              decls = {}
-              for m in re.finditer(r"\b(nmb_\w+)\s*\(", src):
-                  name = m.group(1)
-                  st = max(src.rfind(";", 0, m.start()), src.rfind("}", 0, m.start()), src.rfind("{", 0, m.start()))
-                  ret = " ".join(src[st + 1 : m.start()].split())
-                  if not ret or ret.startswith("typedef") or "(" in ret or "=" in ret:
-                      continue
-                  depth, j = 1, m.end()
-                  while depth and j < len(src):
-                      depth += src[j] == "("
-                      depth -= src[j] == ")"
-                      j += 1
-                  if src[j:].lstrip()[:1] != ";":
-                      continue
-                  ps = src[m.end() : j - 1].strip()
-                  if not ps or ps == "void":
-                      argc = 0
-                  else:
-                      argc, d = 1, 0
-                      for ch in ps:
-                          if ch == "," and d == 0: argc += 1
-                          elif ch == "(": d += 1
-                          elif ch == ")": d -= 1
-                  decls.setdefault(name, argc)
-              return decls
-
-          def parse_rs_defs(rs: str) -> dict[str, int]:
-              defs = {}
-              for m in re.finditer(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nmb_\w+)\s*\(', rs):
-                  depth, j = 1, m.end()
-                  while depth and j < len(rs):
-                      depth += rs[j] == "("
-                      depth -= rs[j] == ")"
-                      j += 1
-                  raw = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", rs[m.end() : j - 1]), flags=re.S).strip()
-                  if not raw:
-                      defs[m.group(1)] = 0
-                  else:
-                      parts, cur, d = [], [], 0
-                      for ch in raw:
-                          if ch == "," and d == 0:
-                              p = "".join(cur).strip()
-                              if p: parts.append(p)
-                              cur = []
-                          else:
-                              if ch in "([<": d += 1
-                              elif ch in ")]>": d -= 1
-                              cur.append(ch)
-                      p = "".join(cur).strip()
-                      if p: parts.append(p)
-                      defs[m.group(1)] = len(parts)
-              return defs
-
-          # [1/4] Disable iPadOS 24A446 QuartzCore vm_write + 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm
-          pmm = unixnu / "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
-          pt = pmm.read_text(encoding="utf-8", errors="replace")
-          needle = 'if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {'
-          if needle in pt:
-              pt = pt.replace(
-                  needle,
-                  'static volatile bool kAllow24A446Patch = false;\n        if (void *start = (kAllow24A446Patch ? dlsym(RTLD_DEFAULT, "CARenderServerStart") : nullptr)) {',
-                  1,
-              )
-              pmm.write_text(pt, encoding="utf-8")
-              print("[1/4] Disabled iPadOS 24A446 QuartzCore vm_write & 30s SIGBUS probe in NativeAdrenoMetalPlugin.mm")
-          elif "ca virtualized key" in pt:
-              raise SystemExit("ERROR: NativeAdrenoMetalPlugin.mm has 'ca virtualized key' under unexpected guard!")
-          else:
-              print("[1/4] NativeAdrenoMetalPlugin.mm has no 24A446 probe, OK")
-
-          # [2/4] Sync & audit ALL nmb_* C/Rust FFI signatures
-          hdr = unixnu / "drivers/AdrenoMetal/bridge/NativeMetalObjects.h"
-          nmb_rs = gpu / "metal/src/nmb.rs"
-          c_decls = parse_c_decls(hdr)
-          rs_text = nmb_rs.read_text(encoding="utf-8", errors="replace")
-          rs_defs = parse_rs_defs(rs_text)
-          print(f"[2/4] NativeMetalObjects.h={len(c_decls)} nmb_*; nmb.rs={len(rs_defs)} nmb_*")
-          changed = False
-          if "nmb_device_open_with_worker_start" in c_decls and "nmb_device_open_with_worker_start" not in rs_defs:
-              anchor = 'pub unsafe extern "C" fn nmb_device_open(_loader: *const c_char, _cache: *const c_char) -> *mut NmbDevice {\n'
-              idx = rs_text.find(anchor)
-              end_fn = rs_text.find("\n}\n", idx)
-              assert idx >= 0 and end_fn > idx
-              wrap = (
-                  '\n\n#[no_mangle]\npub unsafe extern "C" fn nmb_device_open_with_worker_start(\n'
-                  '    loader: *const c_char,\n    cache: *const c_char,\n'
-                  '    _worker_start: Option<unsafe extern "C" fn()>,\n) -> *mut NmbDevice {\n'
-                  '    nmb_device_open(loader, cache)\n}'
-              )
-              rs_text = rs_text[: end_fn + 2] + wrap + rs_text[end_fn + 2 :]
-              changed = True
-              print("  -> Added nmb_device_open_with_worker_start to nmb.rs")
-          if c_decls.get("nmb_heap_new_texture") == 3 and rs_defs.get("nmb_heap_new_texture") == 4:
-              pat = re.compile(
-                  r'(pub\s+unsafe\s+extern\s+"C"\s+fn\s+nmb_heap_new_texture\s*\(\s*h:\s*\*const\s+NmbHeap\s*,\s*d:\s*\*const\s+NmbTextureDescriptor\s*,\s*offset:\s*u64\s*),\s*alias_reused:\s*\*mut\s+bool\s*,?\s*(\)\s*->\s*\*mut\s+NmbTexture\s*\{)',
-                  re.S,
-              )
-              rs_text, n = pat.subn(r"\1\2\n    let alias_reused: *mut bool = std::ptr::null_mut();", rs_text, count=1)
-              assert n == 1
-              changed = True
-              print("  -> Patched nmb_heap_new_texture from 4 args to 3 args in nmb.rs")
-          if changed:
-              nmb_rs.write_text(rs_text, encoding="utf-8")
-              rs_defs = parse_rs_defs(rs_text)
-          bad = [(k, v, rs_defs.get(k)) for k, v in sorted(c_decls.items()) if rs_defs.get(k) != v]
-          if bad:
-              for k, cv, rv in bad:
-                  print(f"  ABI MISMATCH: {k}: header={cv} args, nmb.rs={rv}")
-              raise SystemExit(1)
-          print(f"  -> ABI AUDIT PASSED: {len(c_decls)}/{len(c_decls)} nmb_* match!")
-
-          # [3/4] LinkedFunction::with_specialized_name
-          m2v_src = m2v / "crates/metal2vulkan/src"
-          if not any("fn with_specialized_name" in p.read_text(errors="ignore") for p in m2v_src.rglob("*.rs")):
-              for p in sorted(m2v_src.rglob("*.rs")):
-                  t = p.read_text(encoding="utf-8", errors="replace")
-                  if "pub struct LinkedFunction" in t and "pub fn with_constants(" in t:
-                      t = t.replace("pub fn with_constants(", "pub fn with_specialized_name(self, _name: String) -> Self { self }\n    pub fn with_constants(", 1)
-                      p.write_text(t, encoding="utf-8")
-                      print(f"[3/4] Added LinkedFunction::with_specialized_name in {p.relative_to(m2v)}")
-                      break
-
-          # [4/4] REAL Function::air_bitcode(&self) (NEVER Err stub!)
-          ff = next(p for p in sorted(m2v_src.rglob("*.rs")) if "pub struct Function" in p.read_text(errors="ignore") and "pub fn info(" in p.read_text(errors="ignore"))
-          ft = ff.read_text(encoding="utf-8", errors="replace")
-          if "fn air_bitcode" not in ft:
-              m_struct = re.search(r"pub struct Function\s*\{([^}]*)\}", ft, re.S)
-              print(f"[4/4] Inspecting {ff.relative_to(m2v)}:")
-              if m_struct: print("  Function fields:\n" + m_struct.group(1))
-              sigs = re.findall(r"(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(\s*&self\s*\)\s*->\s*([^\n{]+)", ft)
-              cands = []
-              for nm, rt in sigs:
-                  r = rt.strip()
-                  if any(b in nm for b in ("hash", "name", "digest", "key")): continue
-                  if re.search(r"Result<\s*&(?:'\w+\s+)?\[u8\]", r):
-                      cands.append((0 if any(k in nm for k in ("bitcode", "air", "module", "bytes", "slice")) else 2, nm, "res", r))
-                  elif re.match(r"^&(?:'\w+\s+)?\[u8\]$", r):
-                      cands.append((1 if any(k in nm for k in ("bitcode", "air", "module", "bytes", "slice")) else 3, nm, "sl", r))
-              cands.sort()
-              chosen = None
-              if cands:
-                  _, mn, kd, rt = cands[0]
-                  chosen = f"pub fn air_bitcode(&self) -> {rt} {{ self.{mn}() }}" if kd == "res" else f"pub fn air_bitcode(&self) -> Result<&[u8], &'static str> {{ Ok(self.{mn}()) }}"
-                  print(f"  -> Auto-wired air_bitcode via Function::{mn}()")
-              elif m_struct:
-                  fields = dict((k.strip(), v.strip()) for k, v in re.findall(r"(\w+)\s*:\s*([^,\n]+)", m_struct.group(1)))
-                  lib_f = next((k for k, v in fields.items() if "Library" in v or k in ("library", "lib")), None)
-                  idx_f = next((k for k, v in fields.items() if k in ("index", "idx", "entry_index", "id")), None)
-                  for ln, la, lr in re.findall(r"(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(\s*&self\s*,\s*([^)]+)\)\s*->\s*([^\n{]+)", ft):
-                      if any(k in ln for k in ("bitcode", "module", "air")) and lib_f and idx_f:
-                          r = lr.strip()
-                          chosen = f"pub fn air_bitcode(&self) -> {r} {{ self.{lib_f}.{ln}(self.{idx_f}) }}" if "Result<" in r else f"pub fn air_bitcode(&self) -> Result<&[u8], &'static str> {{ Ok(self.{lib_f}.{ln}(self.{idx_f})) }}"
-                          print(f"  -> Auto-wired air_bitcode via self.{lib_f}.{ln}(self.{idx_f})")
-                          break
-              if not chosen:
-                  print("--- FULL library/function.rs (first 220 lines) ---")
-                  for i, l in enumerate(ft.splitlines()[:220], 1): print(f"{i:4d}: {l}")
-                  raise SystemExit("ERROR: Could not auto-wire REAL Function::air_bitcode(&self)!")
-              ff.write_text(ft.replace("pub fn info(", chosen + "\n    pub fn info(", 1), encoding="utf-8")
-              print(f"  -> Patched {ff.relative_to(m2v)} with real air_bitcode()")
-
-          # [5/5] Build #9: 0196-style rotated-IOSurface shadow render pass + relish 389 replay-thread guard
-          fmm = unixnu / "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm"
-          fsrc = fmm.read_text(encoding="utf-8")
-          if "relish_rotate_vs" not in fsrc:
-              hunks = [
-                  (
-                      '#include "NativeGpuLatency.h"\n',
-                      '#include "NativeGpuLatency.h"\n'
-                      '#include "rotate_turn_metallib.h"\n'
-                      'static bool rotatedSurfacePathEnabled() {\n'
-                      ' static const bool on=access("/var/local/NativeAdrenoMetal.rotation",F_OK)==0;\n'
-                      ' return on;\n'
-                      '}\n'
-                      'static bool rotateCcwEnabled() {\n'
-                      ' return access("/var/local/sweet-rotate-ccw",F_OK)==0;\n'
-                      '}\n',
-                  ),
-                  (
-                      "@property(nonatomic) NSUInteger surfacePlane;\n",
-                      "@property(nonatomic) NSUInteger surfacePlane;\n"
-                      "@property(nonatomic,strong) NBTexture *rotatedBacking;\n"
-                      "@property(nonatomic) uint64_t rotatedMode;\n",
-                  ),
-                  (
-                      " if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;"
-                      "view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}\n"
-                      " return (id<MTLTexture>)view;\n",
-                      " if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;"
-                      "view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}\n"
-                      " if(_rotatedBacking) {\n"
-                      "  NBTexture *bv=_rotatedBacking;\n"
-                      "  if((MTLPixelFormat)descriptor.format!=(MTLPixelFormat)_rotatedBacking.descriptor.format) {\n"
-                      "   id<MTLTexture> mv=[_rotatedBacking newTextureViewWithPixelFormat:(MTLPixelFormat)descriptor.format];\n"
-                      "   if([mv isKindOfClass:[NBTexture class]])bv=(NBTexture *)mv;\n"
-                      "  }\n"
-                      "  view.rotatedBacking=bv;view.rotatedMode=_rotatedMode;\n"
-                      "  NmbTextureDescriptor vd=view.descriptor;vd.rotation=_rotatedMode;view.descriptor=vd;\n"
-                      " }\n"
-                      " return (id<MTLTexture>)view;\n",
-                  ),
-                  (
-                      "@property(nonatomic,strong) NSMutableSet *surfaces;\n",
-                      "@property(nonatomic,strong) NSMutableSet *surfaces;\n"
-                      "@property(nonatomic,strong) NSMutableArray<NBTexture *> *rotatedWrites;\n"
-                      "- (void)encodeRotatedCopies;\n",
-                  ),
-                  (
-                      'static const bool gEncodeThread=access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&\n'
-                      '                                !(getenv("METAL2VULKAN_INLINE_ENCODE") && strcmp(getenv("METAL2VULKAN_INLINE_ENCODE"),"1")==0) &&\n'
-                      '                                (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);\n',
-                      'static bool replaysOnItsOwnThread() {\n'
-                      ' if(access("/var/local/relish-nmb-replay-thread-off",F_OK)==0 || access("/var/local/relish-nmb-encode-thread-too",F_OK)==0)return false;\n'
-                      ' FILE *f=fopen("/var/local/relish-nmb-replay-thread-for","r");\n'
-                      ' if(!f)return false;\n'
-                      ' char line[128];bool found=false;\n'
-                      ' while(!found && fgets(line,sizeof line,f)){line[strcspn(line,"\\r\\n")]=0;found=strcmp(line,getprogname())==0;}\n'
-                      ' fclose(f);return found;\n'
-                      '}\n'
-                      'static const bool gEncodeThread=!replaysOnItsOwnThread() && access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&\n'
-                      '                                !(getenv("METAL2VULKAN_INLINE_ENCODE") && strcmp(getenv("METAL2VULKAN_INLINE_ENCODE"),"1")==0) &&\n'
-                      '                                (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);\n',
-                  ),
-                  (
-                      "- (void)noteSurfaceWrite:(NBTexture *)texture {\n"
-                      " if(texture.surface)self.nativePresentation=YES;\n"
-                      "}\n",
-                      "static std::mutex gRotPipeLock;\n"
-                      "static id<MTLLibrary> gRotLib;\n"
-                      "static id<MTLFunction> gRotVS,gRotFS;\n"
-                      "static id<MTLSamplerState> gRotSampler;\n"
-                      "static NSMutableDictionary<NSNumber *,id<MTLRenderPipelineState>> *gRotPipes;\n"
-                      "static bool ensureRotatePipeline(MTLPixelFormat fmt,id<MTLRenderPipelineState> *outPso,id<MTLSamplerState> *outSamp) {\n"
-                      " id<MTLDevice> dev=(id<MTLDevice>)gDeviceObject;\n"
-                      " if(!dev)return false;\n"
-                      " std::lock_guard<std::mutex> lock(gRotPipeLock);\n"
-                      " if(!gRotLib) {\n"
-                      "  dispatch_data_t data=dispatch_data_create(rotate_turn_metallib,rotate_turn_metallib_len,nullptr,DISPATCH_DATA_DESTRUCTOR_DEFAULT);\n"
-                      "  NSError *err=nil;\n"
-                      "  gRotLib=[dev newLibraryWithData:data error:&err];\n"
-                      "  if(!gRotLib){NBLOG(@\"native-metal: rotate metallib failed: %@\",err);return false;}\n"
-                      "  gRotVS=[gRotLib newFunctionWithName:@\"relish_rotate_vs\"];\n"
-                      "  gRotFS=[gRotLib newFunctionWithName:@\"relish_rotate_fs\"];\n"
-                      "  if(!gRotVS || !gRotFS){NBLOG(@\"native-metal: rotate functions missing\");gRotLib=nil;return false;}\n"
-                      "  MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];\n"
-                      "  sd.minFilter=MTLSamplerMinMagFilterNearest;sd.magFilter=MTLSamplerMinMagFilterNearest;\n"
-                      "  sd.sAddressMode=MTLSamplerAddressModeClampToEdge;sd.tAddressMode=MTLSamplerAddressModeClampToEdge;\n"
-                      "  gRotSampler=[dev newSamplerStateWithDescriptor:sd];\n"
-                      "  if(!gRotSampler){NBLOG(@\"native-metal: rotate sampler failed\");return false;}\n"
-                      "  gRotPipes=[NSMutableDictionary dictionary];\n"
-                      " }\n"
-                      " NSNumber *key=@((unsigned long long)fmt);\n"
-                      " id<MTLRenderPipelineState> pso=gRotPipes[key];\n"
-                      " if(!pso) {\n"
-                      "  MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];\n"
-                      "  pd.vertexFunction=gRotVS;pd.fragmentFunction=gRotFS;\n"
-                      "  pd.colorAttachments[0].pixelFormat=fmt;\n"
-                      "  NSError *err=nil;\n"
-                      "  pso=[dev newRenderPipelineStateWithDescriptor:pd error:&err];\n"
-                      "  if(!pso){NBLOG(@\"native-metal: rotate pipeline fmt %lu failed: %@\",(unsigned long)fmt,err);return false;}\n"
-                      "  gRotPipes[key]=pso;\n"
-                      " }\n"
-                      " *outPso=pso;*outSamp=gRotSampler;\n"
-                      " return true;\n"
-                      "}\n"
-                      "- (void)noteSurfaceWrite:(NBTexture *)texture {\n"
-                      " if(texture.surface)self.nativePresentation=YES;\n"
-                      " if(texture.rotatedBacking) {\n"
-                      "  if(!_rotatedWrites)_rotatedWrites=[NSMutableArray array];\n"
-                      "  if(![_rotatedWrites containsObject:texture])[_rotatedWrites addObject:texture];\n"
-                      " }\n"
-                      "}\n"
-                      "- (void)encodeRotatedCopies {\n"
-                      " if(!_rotatedWrites.count)return;\n"
-                      " NSArray<NBTexture *> *list=[_rotatedWrites copy];\n"
-                      " [_rotatedWrites removeAllObjects];\n"
-                      " for(NBTexture *shadow in list) {\n"
-                      "  NBTexture *backing=shadow.rotatedBacking;\n"
-                      "  if(!backing)continue;\n"
-                      "  id<MTLRenderPipelineState> pso=nil;id<MTLSamplerState> samp=nil;\n"
-                      "  if(!ensureRotatePipeline((MTLPixelFormat)backing.descriptor.format,&pso,&samp))continue;\n"
-                      "  MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];\n"
-                      "  rpd.colorAttachments[0].texture=(id<MTLTexture>)backing;\n"
-                      "  rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;\n"
-                      "  rpd.colorAttachments[0].storeAction=MTLStoreActionStore;\n"
-                      "  id<MTLRenderCommandEncoder> enc=[self renderCommandEncoderWithDescriptor:rpd];\n"
-                      "  if(!enc)continue;\n"
-                      "  MTLViewport vp={0.0,0.0,(double)backing.descriptor.width,(double)backing.descriptor.height,0.0,1.0};\n"
-                      "  [enc setViewport:vp];\n"
-                      "  [enc setRenderPipelineState:pso];\n"
-                      "  [enc setFragmentTexture:(id<MTLTexture>)shadow atIndex:0];\n"
-                      "  [enc setFragmentSamplerState:samp atIndex:0];\n"
-                      "  uint32_t mode=(uint32_t)shadow.rotatedMode;\n"
-                      "  if(rotateCcwEnabled() && (mode==1u || mode==3u))mode=(mode==1u?3u:1u);\n"
-                      "  [enc setFragmentBytes:&mode length:sizeof(mode) atIndex:0];\n"
-                      "  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];\n"
-                      "  [enc endEncoding];\n"
-                      " }\n"
-                      "}\n",
-                  ),
-                  (
-                      "- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}\n"
-                      "- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}\n"
-                      "- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {\n"
-                      " [self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];\n"
-                      "}\n",
-                      "- (NBCommandBuffer *)ensureDrawableRotated:(id<MTLDrawable>)drawable {\n"
-                      " if(!drawable || ![drawable respondsToSelector:@selector(texture)])return self;\n"
-                      " id tex=((id (*)(id,SEL))objc_msgSend)(drawable,@selector(texture));\n"
-                      " if(![tex isKindOfClass:[NBTexture class]])return self;\n"
-                      " NBTexture *nt=(NBTexture *)tex;\n"
-                      " if(!nt.rotatedBacking)return self;\n"
-                      " if(!self.committed){[self noteSurfaceWrite:nt];return self;}\n"
-                      " if(_queue) {\n"
-                      "  NBCommandBuffer *turn=(NBCommandBuffer *)[(id<MTLCommandQueue>)_queue commandBuffer];\n"
-                      "  if(turn){[turn noteSurfaceWrite:nt];[turn commit];return turn;}\n"
-                      " }\n"
-                      " return self;\n"
-                      "}\n"
-                      "- (void)presentDrawable:(id<MTLDrawable>)drawable {\n"
-                      " [[self ensureDrawableRotated:drawable] addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];\n"
-                      "}\n"
-                      "- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {\n"
-                      " (void)time;\n"
-                      " [[self ensureDrawableRotated:drawable] addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];\n"
-                      "}\n"
-                      "- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {\n"
-                      " (void)duration;\n"
-                      " [[self ensureDrawableRotated:drawable] addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];\n"
-                      "}\n",
-                  ),
-                  (
-                      "- (void)commit {\n"
-                      " MetalTimeScope mtlScope;\n"
-                      ' if(self.committed){NBLOG(@"native-metal: commit twice");return;}\n'
-                      " self.committed=YES;\n",
-                      "- (void)commit {\n"
-                      " MetalTimeScope mtlScope;\n"
-                      ' if(self.committed){NBLOG(@"native-metal: commit twice");return;}\n'
-                      " if(_rotatedWrites.count && !self.failedLocally)[self encodeRotatedCopies];\n"
-                      " self.committed=YES;\n",
-                  ),
-                  (
-                      " NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}\n"
-                      " NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);\n",
-                      " NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}\n"
-                      " if(rotation>=1 && rotation<=3 && planes==0 && rotatedSurfacePathEnabled()) {\n"
-                      "  const size_t sw=IOSurfaceGetWidth(surface),sh=IOSurfaceGetHeight(surface);\n"
-                      "  MTLTextureDescriptor *bd=[d copy];\n"
-                      "  bd.width=sw;bd.height=sh;\n"
-                      '  if([bd respondsToSelector:sel_registerName("setRotation:")])\n'
-                      '   ((void (*)(id,SEL,NSUInteger))objc_msgSend)(bd,sel_registerName("setRotation:"),0);\n'
-                      "  bd.usage=d.usage|MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;\n"
-                      "  NBTexture *backing=textureOnBuffer(buffer,bd,start-(uintptr_t)base,row,true);\n"
-                      "  if(backing) {\n"
-                      "   MTLTextureDescriptor *sd=[d copy];\n"
-                      '   if([sd respondsToSelector:sel_registerName("setRotation:")])\n'
-                      '    ((void (*)(id,SEL,NSUInteger))objc_msgSend)(sd,sel_registerName("setRotation:"),0);\n'
-                      "   sd.storageMode=MTLStorageModeShared;\n"
-                      "   sd.usage=d.usage|MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;\n"
-                      "   NBTexture *shadow=(NBTexture *)[self newTextureWithDescriptor:sd];\n"
-                      "   if(shadow) {\n"
-                      "    backing.surface=(IOSurfaceRef)CFRetain(surface);backing.surfacePlane=plane;\n"
-                      "    shadow.surface=(IOSurfaceRef)CFRetain(surface);shadow.surfacePlane=plane;\n"
-                      "    shadow.rotatedBacking=backing;shadow.rotatedMode=rotation;\n"
-                      "    NmbTextureDescriptor sdesc=shadow.descriptor;sdesc.rotation=rotation;shadow.descriptor=sdesc;\n"
-                      "    const uint32_t seed=IOSurfaceGetSeed(surface);\n"
-                      "    backing.lastSurfaceSeed=seed;backing.hasSurfaceSeed=YES;nmb_texture_set_surface_seed(backing.handle,seed);\n"
-                      "    shadow.lastSurfaceSeed=seed;shadow.hasSurfaceSeed=YES;nmb_texture_set_surface_seed(shadow.handle,seed);\n"
-                      "    static std::atomic<uint64_t> gRotLog{0};\n"
-                      "    if(gRotLog.fetch_add(1)<8) {\n"
-                      '     if(FILE *rf=fopen("/var/local/relish-metal.log","a")) {\n'
-                      '      fprintf(rf,"FRONTEND[%d %s]: rotation shadow desc=%lux%lu surf=%zux%zu fmt=%lu rot=%llu ccw=%d\\n",\n'
-                      "              getpid(),getprogname(),(unsigned long)d.width,(unsigned long)d.height,sw,sh,(unsigned long)d.pixelFormat,\n"
-                      "              (unsigned long long)rotation,rotateCcwEnabled()?1:0);\n"
-                      "      fclose(rf);\n"
-                      "     }\n"
-                      "    }\n"
-                      "    gSurfaceTextures++;[backing countUse];[shadow countUse];\n"
-                      "    return (id<MTLTexture>)shadow;\n"
-                      "   }\n"
-                      "  }\n"
-                      " }\n"
-                      " NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);\n",
-                  ),
-              ]
-              for hi, (old, new) in enumerate(hunks, 1):
-                  assert old in fsrc, f"Build #9 rotation hunk {hi} not found in NativeBridgeMetalFrontend.mm!"
-                  fsrc = fsrc.replace(old, new, 1)
-              fmm.write_text(fsrc, encoding="utf-8")
-              print(f"[5/5] Patched {fmm.name} with Build #9 rotated-shadow render pass + relish 389 ({len(hunks)} hunks OK!)")
-          PY
-
-      - name: Build NativeAdrenoMetal.bundle
-        script: |
-          set -euo pipefail
-          BREW_PREFIX="$(brew --prefix)"
-          export PATH="$HOME/.cargo/bin:$BREW_PREFIX/opt/llvm/bin:$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/opt/flex/bin:$BREW_PREFIX/bin:$PATH"
-          WS="$CM_BUILD_DIR/ws"
-          GPU="$WS/relish/relish-gpu"
-          SHIM="$WS/relish/relish-shim"
-          UL="$WS/relish/relish-userland"
-          UNIXNU="$WS/ios-sweet-latest/work/UniXNU"
-          MESA_DIR="$WS/metal-work/turnip/mesa"
-
-          python3 - "$UNIXNU" <<'PYEOF'
-          import json, pathlib, subprocess, sys
-          u = pathlib.Path(sys.argv[1])
-          cache = u / ".cache"
-          cache.mkdir(parents=True, exist_ok=True)
-          venv = cache / "mesa-venv"
-          if not (venv / "bin/meson").exists():
-              subprocess.check_call([sys.executable, "-m", "venv", str(venv)])
-              subprocess.check_call([str(venv / "bin/pip"), "install", "-q", "meson", "mako", "pyyaml", "packaging", "ply"])
-          apins = json.loads((u / "scripts/data/adreno-compiler-inputs.json").read_text())
-          mesa_commit = apins["mesa"]["commit"]
-          mw = cache / "mesa-work"
-          if not mw.exists():
-              mw.mkdir(parents=True)
-              subprocess.check_call(["git", "init", "-q", str(mw)])
-              subprocess.check_call(["git", "-C", str(mw), "fetch", "-q", "--depth", "1", "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa", mesa_commit])
-              subprocess.check_call(["git", "-C", str(mw), "checkout", "-q", "FETCH_HEAD"])
-              patch_list = apins.get("patches") or apins.get("mesa", {}).get("patches") or []
-              if isinstance(patch_list, dict):
-                  patch_list = list(patch_list.keys())
-              if not patch_list:
-                  patch_list = [str(p.relative_to(u)) for p in sorted((u / "patches/mesa").glob("*.patch"))]
-              for item in patch_list:
-                  rel = item.get("path") or item.get("file") or item.get("name") if isinstance(item, dict) else str(item)
-                  pf = u / rel if not rel.startswith("/") else pathlib.Path(rel)
-                  if not pf.exists():
-                      pf = u / "patches/mesa" / rel
-                  if pf.exists():
-                      subprocess.check_call(["git", "-C", str(mw), "apply", str(pf)])
-          gpins_path = u / "scripts/data/gpu-metal-vulkan-inputs.json"
-          gpins = json.loads(gpins_path.read_text()) if gpins_path.exists() else {}
-          m2v = gpins.get("translator") or gpins.get("metal2vulkan") or {}
-          m2v_commit = m2v.get("commit")
-          m2v_url = m2v.get("repository") or m2v.get("url") or "https://github.com/UniXNU/metal2vulkan.git"
-          if m2v_commit:
-              d = cache / "metal2vulkan-work"
-              if not d.exists():
-                  d.mkdir(parents=True)
-                  subprocess.check_call(["git", "init", "-q", str(d)])
-                  subprocess.check_call(["git", "-C", str(d), "fetch", "-q", "--depth", "1", m2v_url, m2v_commit])
-                  subprocess.check_call(["git", "-C", str(d), "checkout", "-q", "FETCH_HEAD"])
-          PYEOF
-
-          (cd "$UNIXNU" && python3 scripts/build-turnip-darwin.py --target ios27) 2>&1 | tee "$CM_BUILD_DIR/gpu-turnip-ios27.log"
-          (cd "$UNIXNU" && python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay --translator-source "$UNIXNU/.cache/metal2vulkan-work") 2>&1 | tee "$CM_BUILD_DIR/gpu-stock-ios27.log"
-
-          set +e
-          (
-            set -euo pipefail
-            cd "$GPU"
-            sed -i '' '/FunctionStage::Extern/d' metal/src/nmb.rs
-            TARGET=ios27 MESA_SRC="$MESA_DIR" MESON="$UNIXNU/.cache/mesa-venv/bin/meson" \
-              CROSS="$UNIXNU/build/mesa-tu-ios27.cross" ABI_DIR="$UL/ios/turnip" \
-              TOOLS="$UNIXNU/.cache/mesa-tools/bin" sh build-m4.sh
-            TARGET=ios27 UNIXNU="$UNIXNU" UNIXNU_BUILD="$UNIXNU/build/adreno-metal-plugin27" \
-              LOWER_MACHO="$SHIM/tools/pac/lower-macho.py" sh build-m5-plugin.sh
-          ) 2>&1 | tee "$CM_BUILD_DIR/gpu-relish-ios27.log"
-          M5_RC=$?
-          set -e
-
-          if [ "$M5_RC" -eq 0 ] && [ -d "$GPU/out/m5-plugin-ios27/NativeAdrenoMetal.bundle" ]; then
-            B="$GPU/out/m5-plugin-ios27/NativeAdrenoMetal.bundle"
-            python3 - "$B" <<'PY'
-          import json, pathlib, subprocess, sys
-          b = pathlib.Path(sys.argv[1])
-          meta = json.loads((b / "gpu-build.json").read_text())
-          assert meta.get("relish_nmb") is True, f"relish_nmb not true: {meta}"
-          nmb_bytes = (b / "librelish_nmb.dylib").read_bytes()
-          assert b"m2v-air-bitcode patch absent" not in nmb_bytes, "FAIL: broken air_bitcode stub still present!"
-          syms = subprocess.check_output(["nm", "-gU", str(b / "librelish_nmb.dylib")], text=True)
-          assert " _nmb_device_open" in syms
-          fe_bytes = (b / "NativeAdrenoMetal").read_bytes()
-          assert b"/var/local/NativeAdrenoMetal.rotation" in fe_bytes, "FAIL: rotation shadow path missing in NativeAdrenoMetal!"
-          assert b"relish_rotate_vs" in fe_bytes, "FAIL: relish_rotate_vs missing in NativeAdrenoMetal!"
-          print("POST-BUILD VERIFICATION PASSED (relish_nmb + rotation shadow verified)!")
-          print("  nmb_device_open_with_worker_start exported:", " _nmb_device_open_with_worker_start" in syms)
-          PY
-            tar -czf "$CM_BUILD_DIR/NativeAdrenoMetal.bundle.tar.gz" -C "$GPU/out/m5-plugin-ios27" NativeAdrenoMetal.bundle
-          else
-            tar -czf "$CM_BUILD_DIR/NativeAdrenoMetal.bundle.tar.gz" -C "$UNIXNU/build/adreno-metal-plugin27" NativeAdrenoMetal.bundle
-            exit "$M5_RC"
-          fi
-          ls -lh "$CM_BUILD_DIR/NativeAdrenoMetal.bundle.tar.gz"
-    artifacts:
-      - NativeAdrenoMetal.bundle.tar.gz
-      - gpu-stock-ios27.log
-      - gpu-relish-ios27.log
-      - gpu-turnip-ios27.log
-
-  build-extras-ios:
-    name: "4. Build Extras (Camera ISP + Relish.app + vtvenus + ksysctl + OIS fw)"
-    instance_type: mac_mini_m2
-    max_build_duration: 30
-    environment:
-      xcode: latest
-    scripts:
-      - name: Checkout ProjectRelish, relish-userland, relish-shim & build extras
-        script: |
-          set -euo pipefail
-          WS="$CM_BUILD_DIR/ws"
-          mkdir -p "$WS" "$CM_BUILD_DIR/extras-out"
-          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$WS/ProjectRelish"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$WS/relish-userland"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$WS/relish-shim"
-
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          LOWER="$WS/relish-shim/tools/pac/lower-macho.py"
-          OUT="$CM_BUILD_DIR/extras-out"
-          mkdir -p "$OUT/camera" "$OUT/app/Relish.app" "$OUT/vtvenus" "$OUT/bin" "$OUT/fw"
-
-          echo "=== 1/5 Camera: ISP.mediacapture + prefs ==="
-          CAM="$WS/relish-userland/ios/camera"
-          W="$CM_BUILD_DIR/work-cam"
-          mkdir -p "$W"
-          xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$W/camera_gpu_metallib" "$CAM/camera_gpu.metal"
-          (cd "$W" && xxd -i camera_gpu_metallib > camera_gpu_metallib.h)
-          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -I"$W" -isysroot "$SDK"             -O3 -Wall -Wno-unused-function -bundle             -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface             -framework Metal -framework Foundation -o "$OUT/camera/ISP.mediacapture"             "$CAM"/{camera_device,camera_pd,camera_isp,synth_camera,camera_source,capture_hooks}.c "$CAM/camera_gpu.m" -lobjc
-          codesign -f -s - "$OUT/camera/ISP.mediacapture"
-          python3 "$LOWER" "$OUT/camera/ISP.mediacapture"
-          codesign --verify --strict "$OUT/camera/ISP.mediacapture"
-
-          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -isysroot "$SDK" -O2 -Wall             -framework CoreFoundation -o "$OUT/bin/prefs" "$WS/relish-userland/ios/jb/prefs.c"
-          codesign -f -s - "$OUT/bin/prefs"
-          python3 "$LOWER" "$OUT/bin/prefs"
-          codesign --verify --strict "$OUT/bin/prefs"
-
-          echo "=== 2/5 Camera OIS/AF lens firmware (lc898124-so2820.fw) ==="
-          for url in             "https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8150/lineage-22.2/drivers/media/platform/msm/camera_8150_op/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8150/lineage-21/drivers/media/platform/msm/camera_8150_op/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/LineageOS/android_kernel_oneplus_sm8150/lineage-21/techpack/camera/drivers/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sm8150/oneplus/SM8150_R_11.0/techpack/camera/drivers/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"             "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sm8150/oneplus/SM8150_Q_10.0/drivers/media/platform/msm/camera_8150_op/cam_sensor_module/cam_ois/ois_fw/LC898124EP3_Code_0_1_2_2_0_0.h"; do
-            if curl -fsSL -o "$W/LC898124EP3_Code_0_1_2_2_0_0.h" "$url"; then
-              echo "Fetched OIS header from $url"
-              python3 "$WS/ProjectRelish/scripts/ios/lc898124-fw.py" "$W/LC898124EP3_Code_0_1_2_2_0_0.h" "$OUT/fw/lc898124-so2820.fw"
-              break
-            fi
-          done
-
-          echo "=== 3/5 Relish.app + relish-settingsd ==="
-          U="$WS/relish-userland/ios"
-          CC_ARM64="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall"
-          A="$OUT/app/Relish.app"
-          $CC_ARM64 -fobjc-arc -o "$A/Relish" "$U/settings/main.m" -framework UIKit -framework Foundation
-          cp "$U/settings/Info.plist" "$U/settings/AppIcon60x60@2x.png" "$U/settings/AppIcon60x60@3x.png" "$A/"
-          codesign -f -s - --entitlements "$U/settings/entitlements.plist" "$A"
-          $CC_ARM64 -o "$OUT/bin/relish-settingsd" "$U/settings/relish-settingsd.c"
-          codesign -f -s - "$OUT/bin/relish-settingsd"
-
-          echo "=== 4/5 Hardware video decode (vtvenus) ==="
-          LOWER_MACHO="$LOWER" sh "$WS/ProjectRelish/scripts/ios/vtvenus-build.sh"
-          cp "$WS/build/vtvenus/"* "$OUT/vtvenus/"
-
-          echo "=== 5/5 ksysctl (/usr/sbin/sysctl) ==="
-          xcrun --sdk iphoneos clang -arch arm64e -mios-version-min=17.0 -isysroot "$SDK" -O2 -Wall             "$WS/ProjectRelish/scripts/ios/ksysctl.c" -o "$OUT/bin/sysctl"
-          codesign -f -s - "$OUT/bin/sysctl"
-          python3 "$LOWER" "$OUT/bin/sysctl"
-          codesign --verify --strict "$OUT/bin/sysctl"
-
-          tar -czf "$CM_BUILD_DIR/relish-extras-ios.tar.gz" -C "$CM_BUILD_DIR" extras-out
-          ls -lh "$CM_BUILD_DIR/relish-extras-ios.tar.gz"
-          tar -tzvf "$CM_BUILD_DIR/relish-extras-ios.tar.gz"
-    artifacts:
-      - relish-extras-ios.tar.gz
-
-  build-sbkeep-signd-ios:
-    name: "5. Build sbkeep.dylib + relish-signd (Stocks/Weather/AppStore/Siri)"
-    instance_type: mac_mini_m2
-    max_build_duration: 45
-    environment:
-      xcode: latest
-    scripts:
-      - name: Install Go & CMake and checkout repos
-        script: |
-          set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export PATH="$(brew --prefix)/bin:$PATH"
-          command -v go >/dev/null 2>&1 || brew install go
-          command -v cmake >/dev/null 2>&1 || brew install cmake
-          go version
-          cmake --version
-          WS="$CM_BUILD_DIR/ws"
-          mkdir -p "$WS"
-          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$WS/ProjectRelish"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$WS/relish-userland"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$WS/relish-shim"
-
-      - name: Build sbkeep.dylib + relish-signd + relishsign.dylib + Apple assets
-        script: |
-          set -euo pipefail
-          export PATH="$(brew --prefix)/bin:$PATH"
-          WS="$CM_BUILD_DIR/ws"
-          SRC_SIGND="$WS/relish-userland/ios/signd"
-          SRC_SBKEEP="$WS/relish-userland/ios/jb/sbkeep.m"
-          LOWER="$WS/relish-shim/tools/pac/lower-macho.py"
-          B="$CM_BUILD_DIR/build-signd"
-          W="$CM_BUILD_DIR/work-signd"
-          OUT="$CM_BUILD_DIR/sbkeep-signd-out"
-          mkdir -p "$B" "$W" "$OUT/apple-assets-v2"
-
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          CLANG="$(xcrun --sdk iphoneos --find clang)"
-
-          echo "=== 1/5 Build sbkeep.dylib (Home Screen stutter fix) ==="
-          "$CLANG" -arch arm64e -mios-version-min=16.0 -isysroot "$SDK" \
-            -O2 -Wall -fobjc-arc -dynamiclib -install_name /usr/lib/sbkeep.dylib \
-            -o "$OUT/sbkeep.dylib" "$SRC_SBKEEP" \
-            -framework Foundation -Wl,-not_for_dyld_shared_cache
-          codesign -f -s - "$OUT/sbkeep.dylib"
-          python3 "$LOWER" "$OUT/sbkeep.dylib"
-          ls -lh "$OUT/sbkeep.dylib"
-
-          echo "=== 2/5 Fetch & patch ipatool/v2@v2.7.0 ==="
-          (cd "$B" && go mod download github.com/majd/ipatool/v2@v2.7.0)
-          mkdir -p "$B/ipatool"
-          cp -R "$(go env GOMODCACHE)/github.com/majd/ipatool/v2@v2.7.0/." "$B/ipatool"
-          chmod -R u+w "$B/ipatool"
-          python3 - "$B/ipatool/pkg/http/constants.go" "Relish/1.0" <<'P'
-          import re, sys
-          t = open(sys.argv[1]).read()
-          n, k = re.subn(r'(DefaultUserAgent\s*=\s*)"[^"]*"', r'\1"%s"' % sys.argv[2], t)
-          assert k == 1, "DefaultUserAgent not found"
-          open(sys.argv[1], "w").write(n)
-          P
-          python3 - "$B/ipatool/internal/sap/machine/machine.go" <<'P'
-          import sys
-          t = open(sys.argv[1]).read()
-          old, new = "if len(hardwareID) == 0 || len(hardwareID) > 20 {", "if len(hardwareID) > 20 {"
-          assert t.count(old) + t.count(new) == 1, "hardwareID check not found"
-          open(sys.argv[1], "w").write(t.replace(old, new))
-          P
-          ! grep -rn "Configurator" --include='*.go' "$B/ipatool/internal/sap" "$B/ipatool/pkg/http"
-          mkdir -p "$B/ipatool/cmd/relish-signd"
-          cp "$SRC_SIGND"/{main,sessions,memory_ios,memory_other}.go "$B/ipatool/cmd/relish-signd/"
-          cp "$SRC_SIGND/sap_sessions.go" "$B/ipatool/internal/sap/relish_sessions.go"
-
-          echo "=== 3/5 Run relish-signd -check on macOS (downloads Apple OS X 10.9 files & verifies live) ==="
-          (cd "$B/ipatool" && go run ./cmd/relish-signd -check)
-          MACCACHE="$HOME/Library/Caches/ipatool/sap/apple-assets-v2"
-          for f in CommerceKit CommerceCore CoreFP CoreFP.icxs; do
-            [ -s "$MACCACHE/$f" ] || { echo "Missing $MACCACHE/$f" >&2; exit 1; }
-            cp "$MACCACHE/$f" "$OUT/apple-assets-v2/$f"
-          done
-          ls -lh "$OUT/apple-assets-v2"
-
-          echo "=== 4/5 Build Unicorn 2.1.4 (x86) static library for iOS arm64 ==="
-          curl -fsSL --retry 3 https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz -o "$W/u.tgz"
-          echo "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4  $W/u.tgz" | shasum -a 256 -c -
-          tar -xzf "$W/u.tgz" -C "$W"
-          patch -d "$W/unicorn-2.1.4" -p1 < "$B/ipatool/tools/patches/unicorn-ios.patch"
-          (
-            export SDKROOT="$SDK" CC="$CLANG" IPHONEOS_DEPLOYMENT_TARGET=16.0 ARCHFLAGS='-arch arm64'
-            cmake -S "$W/unicorn-2.1.4" -B "$W/ub" \
-              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_OSX_ARCHITECTURES=arm64 \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_C_FLAGS='-target arm64-apple-ios16.0' -DCMAKE_BUILD_TYPE=Release \
-              -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF
-            cmake --build "$W/ub" --parallel "$(sysctl -n hw.ncpu)"
-          ) > "$CM_BUILD_DIR/unicorn-ios-build.log" 2>&1 || { tail -40 "$CM_BUILD_DIR/unicorn-ios-build.log"; exit 1; }
-          mkdir -p "$B/unicorn"
-          cp "$W/ub/libunicorn.a" "$B/unicorn/libunicorn.a"
-          ls -lh "$B/unicorn/libunicorn.a"
-
-          echo "=== 5/5 Build relish-signd + relishsign.dylib + roots.pem ==="
-          (
-            cd "$B/ipatool"
-            export SDKROOT="$SDK" CC="$CLANG" IPHONEOS_DEPLOYMENT_TARGET=16.0 GOOS=ios GOARCH=arm64 CGO_ENABLED=1
-            export CGO_LDFLAGS="-Wl,-force_load,$B/unicorn/libunicorn.a -Wl,-export_dynamic"
-            go build -trimpath -ldflags='-s -w' -o "$OUT/relish-signd" ./cmd/relish-signd
-          )
-          cat > "$W/signd.plist" <<'P'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>dynamic-codesigning</key><true/>
-            <key>com.apple.private.security.no-container</key><true/>
-          </dict></plist>
-          P
-          codesign -f -s - -i org.relish.signd --entitlements "$W/signd.plist" "$OUT/relish-signd"
-
-          "$CLANG" -arch arm64e -mios-version-min=16.0 -isysroot "$SDK" \
-            -O2 -Wall -fobjc-arc -dynamiclib -install_name /usr/lib/relishsign.dylib \
-            -o "$OUT/relishsign.dylib" "$SRC_SIGND/relishsign.m" \
-            -framework Foundation -Wl,-not_for_dyld_shared_cache
-          codesign -f -s - "$OUT/relishsign.dylib"
-          python3 "$LOWER" "$OUT/relishsign.dylib"
-
-          security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > "$OUT/roots.pem"
-
-          python3 - "$OUT/relish-signd" "$OUT/relishsign.dylib" "$OUT/sbkeep.dylib" <<'PY'
-          import struct, sys
-          for path in sys.argv[1:]:
-              magic, cpu, sub = struct.unpack_from("<III", open(path, "rb").read(12))
-              st = sub & 0xff
-              print(f"  [OK] {path}: magic={magic:#x} cpu={cpu:#x} subtype={st} ({'arm64e-pac-lowered' if st==2 else 'arm64'})")
-              assert magic == 0xfeedfacf and cpu == 0x0100000c, f"Bad Mach-O arch in {path}!"
-              if path.endswith("relish-signd"):
-                  assert st == 0, f"Expected plain arm64 for {path}!"
-          PY
-
-          tar -czf "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz" -C "$CM_BUILD_DIR" sbkeep-signd-out
-          ls -lh "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz"
-          shasum -a 256 "$CM_BUILD_DIR/relish-sbkeep-signd.tar.gz"
-    artifacts:
-      - relish-sbkeep-signd.tar.gz
-      - unicorn-ios-build.log
-
-  build-hfs-grow-ios:
-    name: "6. Build hfs-grow (Online 30GiB -> 39.5GiB HFS+ Root Expander)"
-    instance_type: mac_mini_m2
-    max_build_duration: 15
-    environment:
-      xcode: latest
-    scripts:
-      - name: Compile hfs-grow (plain arm64 iOS binary)
-        script: |
-          set -euo pipefail
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          CLANG="$(xcrun --sdk iphoneos --find clang)"
-          cat > "$CM_BUILD_DIR/hfs-grow.c" <<'CEOF'
-          #include <errno.h>
-          #include <fcntl.h>
-          #include <stdint.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <sys/attr.h>
-          #include <sys/ioctl.h>
-          #include <sys/mount.h>
-          #include <unistd.h>
-
-          #ifndef DKIOCGETBLOCKSIZE
-          #define DKIOCGETBLOCKSIZE _IOR('d', 24, uint32_t)
-          #endif
-          #ifndef DKIOCGETBLOCKCOUNT
-          #define DKIOCGETBLOCKCOUNT _IOR('d', 25, uint64_t)
-          #endif
-          #ifndef HFSIOC_RESIZE_VOLUME
-          #define HFSIOC_RESIZE_VOLUME _IOW('h', 2, uint64_t)
-          #endif
-
-          int main(int argc, char **argv) {
-              const char *mnt = "/";
-              struct statfs sf;
-              if (statfs(mnt, &sf) != 0) {
-                  perror("statfs");
-                  return 1;
-              }
-              uint64_t cur_bytes = (uint64_t)sf.f_blocks * (uint64_t)sf.f_bsize;
-              uint64_t free_bytes = (uint64_t)sf.f_bfree * (uint64_t)sf.f_bsize;
-              printf("mount=%s fstype=%s dev=%s bsize=%u cur=%llu (%.2f GiB) free=%llu (%.2f GiB)\n",
-                     mnt, sf.f_fstypename, sf.f_mntfromname, sf.f_bsize,
-                     (unsigned long long)cur_bytes, cur_bytes / 1073741824.0,
-                     (unsigned long long)free_bytes, free_bytes / 1073741824.0);
-
-              uint32_t blksize = 0;
-              uint64_t blkcnt = 0;
-              int fd = open(sf.f_mntfromname, O_RDONLY);
-              if (fd >= 0) {
-                  if (ioctl(fd, DKIOCGETBLOCKSIZE, &blksize) == 0 &&
-                      ioctl(fd, DKIOCGETBLOCKCOUNT, &blkcnt) == 0) {
-                      uint64_t dev_bytes = (uint64_t)blksize * blkcnt;
-                      printf("device=%s sector=%u count=%llu total=%llu (%.3f GiB)\n",
-                             sf.f_mntfromname, blksize, (unsigned long long)blkcnt,
-                             (unsigned long long)dev_bytes, dev_bytes / 1073741824.0);
-                  } else {
-                      printf("device ioctl failed: %s\n", strerror(errno));
-                  }
-                  close(fd);
-              } else {
-                  printf("open(%s) failed: %s\n", sf.f_mntfromname, strerror(errno));
-              }
-
-              if (argc < 2 || strcmp(argv[1], "--info") == 0) {
-                  printf("Usage: %s <target_bytes>\n", argv[0]);
-                  return 0;
-              }
-              char *end = NULL;
-              uint64_t target = strtoull(argv[1], &end, 0);
-              if (!end || *end != '\0' || target <= cur_bytes || (target % 4096) != 0) {
-                  fprintf(stderr, "invalid target_bytes=%s (must be > cur_bytes and 4096-aligned)\n", argv[1]);
-                  return 2;
-              }
-              if (blksize && blkcnt && target > (uint64_t)blksize * blkcnt) {
-                  fprintf(stderr, "target %llu exceeds device size %llu\n",
-                          (unsigned long long)target, (unsigned long long)((uint64_t)blksize * blkcnt));
-                  return 2;
-              }
-              printf("Calling fsctl(\"%s\", HFSIOC_RESIZE_VOLUME, %llu [%.3f GiB])...\n",
-                     mnt, (unsigned long long)target, target / 1073741824.0);
-              if (fsctl(mnt, HFSIOC_RESIZE_VOLUME, &target, 0) != 0) {
-                  fprintf(stderr, "fsctl(HFSIOC_RESIZE_VOLUME) failed: %d (%s)\n", errno, strerror(errno));
-                  return 1;
-              }
-              sync();
-              if (statfs(mnt, &sf) == 0) {
-                  uint64_t new_bytes = (uint64_t)sf.f_blocks * (uint64_t)sf.f_bsize;
-                  uint64_t new_free = (uint64_t)sf.f_bfree * (uint64_t)sf.f_bsize;
-                  printf("SUCCESS: new=%llu (%.2f GiB) free=%llu (%.2f GiB)\n",
-                         (unsigned long long)new_bytes, new_bytes / 1073741824.0,
-                         (unsigned long long)new_free, new_free / 1073741824.0);
-              }
-              return 0;
-          }
-          CEOF
-
-          "$CLANG" -arch arm64 -mios-version-min=16.0 -isysroot "$SDK" -O2 -Wall -Wextra \
-            -o "$CM_BUILD_DIR/hfs-grow" "$CM_BUILD_DIR/hfs-grow.c"
-          codesign -f -s - -i org.relish.hfs-grow "$CM_BUILD_DIR/hfs-grow"
-
-          python3 - "$CM_BUILD_DIR/hfs-grow" <<'PY'
-          import struct, sys
-          magic, cpu, sub = struct.unpack_from("<III", open(sys.argv[1], "rb").read(12))
-          st = sub & 0xff
-          print(f"[OK] hfs-grow: magic={magic:#x} cpu={cpu:#x} subtype={st} (arm64)")
-          assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0
-          PY
-          ls -lh "$CM_BUILD_DIR/hfs-grow"
-          shasum -a 256 "$CM_BUILD_DIR/hfs-grow"
-    artifacts:
-      - hfs-grow
+      - slpid
