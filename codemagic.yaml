@@ -1,6 +1,6 @@
 workflows:
   build-gm1925-fp:
-    name: "Build GM1925 Fingerprint Helper v3 (Y=2728 + streaming qseecom_region + ION pool + cali path)"
+    name: "Build GM1925 Fingerprint Helper v4 (Y=2728 + OOS10 HAL msg 6/1000/1001 + 20-step progress)"
     instance_type: mac_mini_m2
     max_build_duration: 15
     environment:
@@ -311,6 +311,47 @@ workflows:
           assert old_fpd in fpd_s, "relish-fpd.c: elf_open(hal) block not found"
           fpd_p.write_text(fpd_s.replace(old_fpd, new_fpd, 1), encoding="utf-8", newline="\n")
           print("[OK] patched relish-fpd.c (where=2728, elf_partly=1)")
+
+          # 4. serve.c: GM1925 OOS10/11 Goodix HAL (gfp9508) differences from hotdogg:
+          #   - notifyEnumerate sends msg->type == 6 (not 11) -> otherwise fingers stays 0 and Lock Screen never arms!
+          #   - finger down/up send msg->type == 1 with a == 1000 / 1001 (not types 7 / 8) -> needed for Touch ID UI & bubble press state!
+          #   - gfp9508 enrolls in 20 steps (not 32) -> scale remaining count to TOUCHES (32) for Apple's BiometricKitUI progress animation.
+          srv_p = fp / "serve.c"
+          srv_s = srv_p.read_text(encoding="utf-8")
+
+          old_case1 = '\tcase 1: if (m->a > 0 && m->a != 1101) post(E_PICTURE, m->a); break;'
+          new_case1 = (
+              '\tcase 1:\n'
+              '\t\tif (m->a == 1000)\n'
+              '\t\t\tpost(E_DOWN, 0);\n'
+              '\t\telse if (m->a == 1001)\n'
+              '\t\t\tpost(E_UP, 0);\n'
+              '\t\telse if (m->a > 0 && m->a != 1101)\n'
+              '\t\t\tpost(E_PICTURE, m->a);\n'
+              '\t\tbreak;'
+          )
+          assert old_case1 in srv_s, "serve.c: case 1 not found"
+          srv_s = srv_s.replace(old_case1, new_case1, 1)
+
+          old_case11 = '\tcase 11:\n\t\tif (listing && m->b != 0 && fingers < (int)(sizeof(finger) / sizeof(finger[0])))\n\t\t\tfinger[fingers++] = (uint32_t)m->b;\n\t\tbreak;'
+          new_case11 = '\tcase 6:\n\tcase 11:\n\t\tif (listing && m->b != 0 && fingers < (int)(sizeof(finger) / sizeof(finger[0])))\n\t\t\tfinger[fingers++] = (uint32_t)m->b;\n\t\tbreak;'
+          assert old_case11 in srv_s, "serve.c: case 11 not found"
+          srv_s = srv_s.replace(old_case11, new_case11, 1)
+
+          old_left = '\t\tcase E_LEFT:\n\t\t\tanswer(adding, "left %d %d\\n", e->v, TOUCHES);\n\t\t\tif (e->v == 0)\n\t\t\t\tadd_end(NULL);\n\t\t\tbreak;'
+          new_left = (
+              '\t\tcase E_LEFT: {\n'
+              '\t\t\tconst int scaled = e->v <= 0 ? 0 : e->v >= 20 ? TOUCHES - 1 : (e->v * TOUCHES + 10) / 20;\n'
+              '\t\t\tanswer(adding, "left %d %d\\n", scaled, TOUCHES);\n'
+              '\t\t\tif (e->v == 0)\n'
+              '\t\t\t\tadd_end(NULL);\n'
+              '\t\t\tbreak;\n'
+              '\t\t}'
+          )
+          assert old_left in srv_s, "serve.c: case E_LEFT not found"
+          srv_s = srv_s.replace(old_left, new_left, 1)
+          srv_p.write_text(srv_s, encoding="utf-8", newline="\n")
+          print("[OK] patched serve.c (msg 6 enumerate, 1000/1001 down/up, 20->32 progress scaling)")
           PYEOF
 
           git diff --stat
