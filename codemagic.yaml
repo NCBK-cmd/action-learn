@@ -1,6 +1,6 @@
 workflows:
   build-gm1925-fp:
-    name: "Build GM1925 Fingerprint Helper v2 (streaming qseecom_region + ION pool + cali path)"
+    name: "Build GM1925 Fingerprint Helper v3 (Y=2728 + streaming qseecom_region + ION pool + cali path)"
     instance_type: mac_mini_m2
     max_build_duration: 15
     environment:
@@ -296,14 +296,21 @@ workflows:
           bio_p.write_text(bio_s, encoding="utf-8", newline="\n")
           print("[OK] patched bionic.c (relative host_root paths + sched_setaffinity)")
 
-          # 3. relish-fpd.c: allow unused Android HIDL wrapper symbols in OOS10/11 libgf_ud_hal.so
+          # 3. relish-fpd.c:
+          #   - GM1925 / OnePlus 7 Pro 5G optical sensor center Y = 2728
+          #     (from system.prop: fod.location.X_Y=605,2613, size=230,230 -> center 720, 2728)
+          #   - allow unused Android HIDL wrapper symbols in OOS10/11 libgf_ud_hal.so
           fpd_p = fp / "relish-fpd.c"
           fpd_s = fpd_p.read_text(encoding="utf-8")
+          old_where = 'int where = 2436;'
+          new_where = 'int where = 2728;'
+          assert old_where in fpd_s, "relish-fpd.c: int where = 2436 not found"
+          fpd_s = fpd_s.replace(old_where, new_where, 1)
           old_fpd = '\tstage = "the library";\n\tstruct elf *e = elf_open(hal, host_lookup);'
           new_fpd = '\tstage = "the library";\n\telf_partly = 1;\n\tstruct elf *e = elf_open(hal, host_lookup);\n\telf_partly = 0;'
           assert old_fpd in fpd_s, "relish-fpd.c: elf_open(hal) block not found"
           fpd_p.write_text(fpd_s.replace(old_fpd, new_fpd, 1), encoding="utf-8", newline="\n")
-          print("[OK] patched relish-fpd.c (elf_partly=1)")
+          print("[OK] patched relish-fpd.c (where=2728, elf_partly=1)")
           PYEOF
 
           git diff --stat
