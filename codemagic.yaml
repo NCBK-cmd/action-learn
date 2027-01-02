@@ -1,307 +1,222 @@
 workflows:
-  build-gm1925-slpid-parallax:
-    name: "Build GM1925 slpid v2 (Hysteresis Parallax Anti-Jitter)"
+  build-xnu-relish142:
+    name: "1. Build XNU Kernel 2027-01-01 (relish142: FP/TouchID/PowerOff/Recovery/Alpha)"
     instance_type: mac_mini_m2
-    max_build_duration: 15
+    max_build_duration: 120
     environment:
       xcode: latest
     scripts:
-      - name: Checkout relish-userland 1.0, apply GM1925 v2 parallax anti-jitter patch, run fusion-test, build slpid
+      - name: Checkout relish-xnu-sm8150 (main) & ProjectRelish (testing)
         script: |
           set -euo pipefail
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/relish-userland"
-          cd "$CM_BUILD_DIR/relish-userland"
-          echo "relish-userland HEAD: $(git rev-parse HEAD)"
+          git clone --depth 1 --branch main https://github.com/project-relish/relish-xnu-sm8150.git "$CM_BUILD_DIR/xnu"
+          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$CM_BUILD_DIR/ProjectRelish"
+          cd "$CM_BUILD_DIR/xnu"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk macosx --show-sdk-path
+          sysctl -n hw.ncpu
+          echo "relish-xnu-sm8150 (main) HEAD: $(git rev-parse HEAD)"
+          git log -n 3 --oneline
 
-          python3 - "$CM_BUILD_DIR/relish-userland/ios/adsp/fusion.h" "$CM_BUILD_DIR/relish-userland/ios/adsp/adspd.c" <<'PYEOF'
-          import pathlib, sys
+      - name: Build bootstrap KERNEL_SDK
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/xnu"
+          SDK_IOS="$(xcrun --sdk iphoneos --show-sdk-path)"
+          KSDK="$PWD/BUILD/sdk-ios26"
+          mkdir -p "$KSDK/usr/local/lib/kernel" "$KSDK/usr/local/include" "$KSDK/usr/local/libexec"
 
-          fus_p = pathlib.Path(sys.argv[1])
-          adsp_p = pathlib.Path(sys.argv[2])
-
-          fus = fus_p.read_text(encoding="utf-8")
-
-          old_struct = """\tfloat q6[4], q9[4];
-          \tfloat bias[3];\t\t\t/* gyro, rad/s */
-          \tfloat up[3], acc[3];\t\t/* unit "up" and the acceleration in g, device axes, SLPI sign */
-          \tfloat w[3];\t\t\t/* last rate without the bias */
-          \tfloat mag[3], magb[3], magr;\t/* raw field, hard-iron offset, field strength */
-          \tint level;\t\t\t/* the offset: 0 none, 1 the DSP's or an old one, 2 fitted in this run */
-          \tbool have_acc, have_q, have_q9, have_mag, have_bias, new_fit;"""
-
-          new_struct = """\tfloat q6[4], q6_out[4], q9[4];
-          \tfloat bias[3];\t\t\t/* gyro, rad/s */
-          \tfloat up[3], acc[3];\t\t/* unit "up" and the acceleration in g, device axes, SLPI sign */
-          \tfloat w[3], w_out[3];\t\t/* last rate without the bias (raw & deadbanded/LPF for HID/parallax) */
-          \tfloat mag[3], magb[3], magr;\t/* raw field, hard-iron offset, field strength */
-          \tint level;\t\t\t/* the offset: 0 none, 1 the DSP's or an old one, 2 fitted in this run */
-          \tbool have_acc, have_q, have_q9, have_mag, have_bias, new_fit, q6_moving;"""
-
-          assert old_struct in fus, "old_struct not found"
-          fus = fus.replace(old_struct, new_struct, 1)
-
-          old_init = """\tf->q6[3] = f->q9[3] = 1;"""
-          new_init = """\tf->q6[3] = f->q6_out[3] = f->q9[3] = 1;"""
-          assert old_init in fus, "old_init not found"
-          fus = fus.replace(old_init, new_init, 1)
-
-          old_gyro_block = """\tif (!f->have_q) {
-          \t\tfus_tilt(f->up, f->q6);
-          \t\tf->have_q = true;
-          \t}
-          \t/* at rest the gyro reads its own bias */
-          \tfloat d[3] = { g[0] - f->still_w[0], g[1] - f->still_w[1], g[2] - f->still_w[2] };
-          \tconst float an = fus_len(f->acc);
-          \tif (fus_len(d) < 0.02f && fus_len(g) < 0.12f && fabsf(an - 1) < 0.05f) {
-          \t\tf->still += dt;
-          \t\tif (f->still > 1) {
-          \t\t\tconst float k = f->have_bias ? fminf(1, dt / 2) : 1;
-          \t\t\tfor (int i = 0; i < 3; i++)
-          \t\t\t\tf->bias[i] += k * (f->still_w[i] - f->bias[i]);
-          \t\t\tf->have_bias = true;
-          \t\t}
-          \t} else {
-          \t\tf->still = 0;
-          \t}
-          \tfor (int i = 0; i < 3; i++) {
-          \t\tf->still_w[i] += (f->still > 0 ? fminf(1, dt / 0.5f) : 1) * d[i];
-          \t\tf->w[i] = g[i] - f->bias[i];
-          \t}
-          \t/* gravity corrects the tilt, only while the phone is not being pushed about */
-          \tconst float kp = f->have_acc && fabsf(an - 1) < 0.15f ? 1.0f : 0;
-          \tfor (int which = 0; which < 2; which++) {
-          \t\tfloat *q = which ? f->q9 : f->q6, R[3][3], e[3];
-          \t\tif (which && !f->have_q9)
-          \t\t\tcontinue;
-          \t\tfus_turn(q, f->w, dt);
-          \t\t/* the accelerometer's sample belongs to the attitude after the turn */
-          \t\tfus_mat(q, R);
-          \t\tconst float *v = R[2], *a = f->up;
-          \t\te[0] = kp * (a[1] * v[2] - a[2] * v[1]);
-          \t\te[1] = kp * (a[2] * v[0] - a[0] * v[2]);
-          \t\te[2] = kp * (a[0] * v[1] - a[1] * v[0]);
-          \t\tfus_turn(q, e, dt);
-          \t}"""
-
-          new_gyro_block = """\tif (!f->have_q) {
-          \t\tfus_tilt(f->up, f->q6);
-          \t\tmemcpy(f->q6_out, f->q6, sizeof(f->q6_out));
-          \t\tf->q6_moving = false;
-          \t\tf->have_q = true;
-          \t}
-          \t/* at rest the gyro reads its own bias (tighter gate prevents slow hand tilt from poisoning bias) */
-          \tfloat d[3] = { g[0] - f->still_w[0], g[1] - f->still_w[1], g[2] - f->still_w[2] };
-          \tconst float an = fus_len(f->acc);
-          \tif (fus_len(d) < 0.008f && fus_len(g) < 0.06f && fabsf(an - 1) < 0.03f) {
-          \t\tf->still += dt;
-          \t\tif (f->still > 1) {
-          \t\t\tconst float k = f->have_bias ? fminf(1, dt / 6.0f) : 1;
-          \t\t\tfor (int i = 0; i < 3; i++)
-          \t\t\t\tf->bias[i] += k * (f->still_w[i] - f->bias[i]);
-          \t\t\tf->have_bias = true;
-          \t\t}
-          \t} else {
-          \t\tf->still = 0;
-          \t}
-          \tfor (int i = 0; i < 3; i++) {
-          \t\tf->still_w[i] += (f->still > 0 ? fminf(1, dt / 0.5f) : 1) * d[i];
-          \t\tf->w[i] = g[i] - f->bias[i];
-          \t}
-          \t/* soft deadband + smooth EMA on gyro output (kills stationary LSB noise & light-grip tremor) */
-          \tconst float wn = fus_len(f->w);
-          \tconst float w_dz = 0.025f;\t\t/* ~1.43 deg/s */
-          \tconst float w_scale = wn > w_dz ? (wn - w_dz) / wn : 0.0f;
-          \tconst float w_alpha = dt > 0 ? 1.0f - expf(-dt / 0.06f) : 1.0f;
-          \tfor (int i = 0; i < 3; i++) {
-          \t\tconst float wd = f->w[i] * w_scale;
-          \t\tf->w_out[i] = (w_scale == 0.0f && fabsf(f->w_out[i]) < 0.002f) ? 0.0f : f->w_out[i] + w_alpha * (wd - f->w_out[i]);
-          \t}
-          \t/* gravity corrects the tilt, only while the phone is not being pushed about */
-          \tconst float kp = f->have_acc && fabsf(an - 1) < 0.15f ? 1.0f : 0;
-          \tfor (int which = 0; which < 2; which++) {
-          \t\tfloat *q = which ? f->q9 : f->q6, R[3][3], e[3];
-          \t\tif (which && !f->have_q9)
-          \t\t\tcontinue;
-          \t\tfus_turn(q, f->w, dt);
-          \t\t/* the accelerometer's sample belongs to the attitude after the turn */
-          \t\tfus_mat(q, R);
-          \t\tconst float *v = R[2], *a = f->up;
-          \t\te[0] = kp * (a[1] * v[2] - a[2] * v[1]);
-          \t\te[1] = kp * (a[2] * v[0] - a[0] * v[2]);
-          \t\te[2] = kp * (a[0] * v[1] - a[1] * v[0]);
-          \t\tfus_turn(q, e, dt);
-          \t}
-          \t/* hysteresis angular lock + 150 ms NLERP smoothing on 6-axis parallax output quaternion */
-          \t{
-          \t\tconst float dot = f->q6_out[0] * f->q6[0] + f->q6_out[1] * f->q6[1] + f->q6_out[2] * f->q6[2] + f->q6_out[3] * f->q6[3];
-          \t\tconst float sign = dot < 0 ? -1.0f : 1.0f;
-          \t\tfloat d2 = 0;
-          \t\tfor (int i = 0; i < 4; i++) {
-          \t\t\tconst float di = sign * f->q6[i] - f->q6_out[i];
-          \t\t\td2 += di * di;
-          \t\t}
-          \t\tconst float ang = 2.0f * sqrtf(d2);
-          \t\tif (!f->q6_moving) {
-          \t\t\tif (ang > 0.0140f || wn > 0.08f)\t\t/* unlock at > 0.80 deg tilt or > 4.6 deg/s turn */
-          \t\t\t\tf->q6_moving = true;
-          \t\t} else if (ang < 0.0020f && w_scale == 0.0f) {\t\t/* re-lock once settled within 0.11 deg */
-          \t\t\tf->q6_moving = false;
-          \t\t}
-          \t\tif (f->q6_moving) {
-          \t\t\tconst float qa = dt > 0 ? 1.0f - expf(-dt / 0.15f) : 1.0f;
-          \t\t\tfloat nq[4], s = 0;
-          \t\t\tfor (int i = 0; i < 4; i++) {
-          \t\t\t\tnq[i] = f->q6_out[i] + qa * (sign * f->q6[i] - f->q6_out[i]);
-          \t\t\t\ts += nq[i] * nq[i];
-          \t\t\t}
-          \t\t\ts = sqrtf(s);
-          \t\t\tif (s > 1e-6f)
-          \t\t\t\tfor (int i = 0; i < 4; i++)
-          \t\t\t\t\tf->q6_out[i] = nq[i] / s;
-          \t\t}
-          \t}"""
-
-          assert old_gyro_block in fus, "old_gyro_block not found"
-          fus = fus.replace(old_gyro_block, new_gyro_block, 1)
-
-          old_rep6 = """\tfus_user(f, f->q6, ua);
-          \tmemset(o, 0, FUS_REPORT6);
-          \to[0] = 3;
-          \tmemcpy(o + 1, &st, 2);\t\t\t/* unaligned: the six-axis report has its status at 1 */
-          \tfus_put(o + 12, f->q6, 4);
-          \tfus_put(o + 28, f->w, 3);
-          \tfus_put(o + 40, ua, 3);"""
-
-          new_rep6 = """\tfus_user(f, f->q6_out, ua);
-          \tif (!f->q6_moving && fus_len(ua) < 0.025f)
-          \t\tmemset(ua, 0, sizeof(ua));
-          \tmemset(o, 0, FUS_REPORT6);
-          \to[0] = 3;
-          \tmemcpy(o + 1, &st, 2);\t\t\t/* unaligned: the six-axis report has its status at 1 */
-          \tfus_put(o + 12, f->q6_out, 4);
-          \tfus_put(o + 28, f->w_out, 3);
-          \tfus_put(o + 40, ua, 3);"""
-
-          assert old_rep6 in fus, "old_rep6 not found"
-          fus = fus.replace(old_rep6, new_rep6, 1)
-          fus_p.write_text(fus, encoding="utf-8")
-
-          adsp = adsp_p.read_text(encoding="utf-8")
-
-          old_hid_acc_gyro = """\tif (!strcmp(t->type, "accel")) {
-          \t\tr.kind = 1;
-          \t\tfor (int i = 0; i < 3; i++) r.v[i] = -t->v[i] / 9.80665f;
-          \t\thid_send(&r);
-          \t\tint o = hid_orient_from(r.v);
-          \t\tstatic uint64_t one_s;
-          \t\tif (!one_s) {
-          \t\t\tmach_timebase_info_data_t tb;
-          \t\t\tmach_timebase_info(&tb);
-          \t\t\tone_s = tb.numer ? 1000000000ull * tb.denom / tb.numer : 24000000ull;
-          \t\t}
-          \t\tif (o && (o != hid_orient || r.ts - hid_orient_sent > one_s)) {
-          \t\t\thid_orient = o;
-          \t\t\thid_orient_sent = r.ts;
-          \t\t\tstruct sweet_motion_sample ro = { 4, (uint32_t)o, r.ts, { 0 }, t->status };
-          \t\t\thid_send(&ro);
-          \t\t}
-          \t} else if (!strcmp(t->type, "gyro")) {
-          \t\tr.kind = 2;
-          \t\tmemcpy(r.v, t->v, sizeof(r.v));
-          \t\thid_send(&r);"""
-
-          new_hid_acc_gyro = """\tif (!strcmp(t->type, "accel")) {
-          \t\tstatic float acc_lp[3], acc_out[3];
-          \t\tstatic int acc_init;
-          \t\tfloat raw[3], d2 = 0.0f;
-          \t\tr.kind = 1;
-          \t\tfor (int i = 0; i < 3; i++) {
-          \t\t\traw[i] = -t->v[i] / 9.80665f;
-          \t\t\tacc_lp[i] = acc_init ? acc_lp[i] + 0.20f * (raw[i] - acc_lp[i]) : raw[i];
-          \t\t\tfloat di = acc_lp[i] - acc_out[i];
-          \t\t\td2 += di * di;
-          \t\t}
-          \t\tif (!acc_init || d2 > 0.005f * 0.005f) {
-          \t\t\tmemcpy(acc_out, acc_lp, sizeof(acc_out));
-          \t\t\tacc_init = 1;
-          \t\t}
-          \t\tmemcpy(r.v, acc_out, sizeof(r.v));
-          \t\thid_send(&r);
-          \t\tint o = hid_orient_from(acc_lp);
-          \t\tstatic uint64_t one_s;
-          \t\tif (!one_s) {
-          \t\t\tmach_timebase_info_data_t tb;
-          \t\t\tmach_timebase_info(&tb);
-          \t\t\tone_s = tb.numer ? 1000000000ull * tb.denom / tb.numer : 24000000ull;
-          \t\t}
-          \t\tif (o && (o != hid_orient || r.ts - hid_orient_sent > one_s)) {
-          \t\t\thid_orient = o;
-          \t\t\thid_orient_sent = r.ts;
-          \t\t\tstruct sweet_motion_sample ro = { 4, (uint32_t)o, r.ts, { 0 }, t->status };
-          \t\t\thid_send(&ro);
-          \t\t}
-          \t} else if (!strcmp(t->type, "gyro")) {
-          \t\tr.kind = 2;
-          \t\tif (fus.have_bias)
-          \t\t\tmemcpy(r.v, fus.w_out, sizeof(r.v));
-          \t\telse
-          \t\t\tmemcpy(r.v, t->v, sizeof(r.v));
-          \t\thid_send(&r);"""
-
-          assert old_hid_acc_gyro in adsp, "old_hid_acc_gyro not found"
-          adsp = adsp.replace(old_hid_acc_gyro, new_hid_acc_gyro, 1)
-
-          old_order = """\t\t\tsns_file_put(t2);
-          \t\t\tsns_hid_put(t);
-          \t\t\tmotion_put(t);"""
-          new_order = """\t\t\tsns_file_put(t2);
-          \t\t\tmotion_put(t);
-          \t\t\tsns_hid_put(t);"""
-          assert old_order in adsp, "old_order not found"
-          adsp = adsp.replace(old_order, new_order, 1)
-
-          old_rate = """\t\tif (on && now - rate_at >= 200) {
-          \t\t\trate_at = now;
-          \t\t\tconst float w = want_hz();
-          \t\t\tconst int q = motion_quiet && up > 60000;
-          \t\t\tif (w != hz || q != quiet) {"""
-
-          new_rate = """\t\tif (on && now - rate_at >= 200) {
-          \t\t\tstatic uint64_t high_until;
-          \t\t\trate_at = now;
-          \t\t\tfloat w = want_hz();
-          \t\t\tconst int q = motion_quiet && up > 60000;
-          \t\t\tif (w > hz)
-          \t\t\t\thigh_until = now + 5000;
-          \t\t\telse if (w < hz && !q && now < high_until)
-          \t\t\t\tw = hz;
-          \t\t\tif (w != hz || q != quiet) {"""
-
-          assert old_rate in adsp, "old_rate not found"
-          adsp = adsp.replace(old_rate, new_rate, 1)
-          adsp_p.write_text(adsp, encoding="utf-8")
-          print("[OK] Patched fusion.h & adspd.c (v2)")
+          cat > "$KSDK/usr/local/libexec/availability.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          import pathlib, re, subprocess, sys
+          if len(sys.argv) != 2 or sys.argv[1] not in ("--macosx", "--ios"):
+              raise SystemExit("usage: availability.py --macosx|--ios")
+          sdk, prefix = ("macosx", "__MAC_") if sys.argv[1] == "--macosx" else ("iphoneos", "__IPHONE_")
+          sdk_root = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
+          header = pathlib.Path(sdk_root) / "usr/include/AvailabilityVersions.h"
+          pattern = re.compile(r"^#define " + re.escape(prefix) + r"(\d+)_(\d+)(?:_(\d+))?\s")
+          versions = [".".join(p for p in m.groups() if p is not None)
+                      for line in header.read_text().splitlines()
+                      if (m := pattern.match(line))]
+          print(" ".join(versions))
           PYEOF
+          chmod +x "$KSDK/usr/local/libexec/availability.py"
 
-          echo "=== 1. Run fusion-test on macOS host ==="
-          cc -O2 -Wall -Wextra -Werror ios/adsp/fusion-test.c -Iios/adsp -lm -o "$CM_BUILD_DIR/fusion-test"
-          "$CM_BUILD_DIR/fusion-test"
+          export XNU_AVAILABILITY_PL="$KSDK/usr/local/libexec/availability.py"
+          make -j"$(sysctl -n hw.ncpu)" SDKROOT="$SDK_IOS" ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
+            DSTROOT="$KSDK" OBJROOT="$PWD/BUILD/obj-hdrs" SYMROOT="$PWD/BUILD/obj-hdrs" \
+            RC_DARWIN_KERNEL_VERSION=25.5.0 \
+            installhdrs
 
-          echo "=== 2. Build plain arm64 slpid ==="
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          CC="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall -Wextra"
-          (cd ios && $CC -Wno-unused-parameter -DSLPI -Iwland -o "$CM_BUILD_DIR/slpid-gm1925" \
-            adsp/adspd.c adsp/edge.c wland/smem.c wland/qmi.c wland/pmem.c)
-          codesign -f -s - "$CM_BUILD_DIR/slpid-gm1925"
+          CC_KEXT="$(find /Applications/Xcode*.app -name 'libclang_rt.cc_kext.a' -o -name 'libcc_kext.a' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$CC_KEXT" ]; then
+            echo "Using Xcode compiler-rt kext archive: $CC_KEXT"
+            lipo -info "$CC_KEXT" || true
+            cp "$CC_KEXT" "$KSDK/usr/local/lib/kernel/libcc_kext.a"
+          else
+            echo "Fetching KDK from dortania/KdkSupportPkg for libcc_kext.a..."
+            URL="$(curl -fsSL https://raw.githubusercontent.com/dortania/KdkSupportPkg/gh-pages/manifest.json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["url"])')"
+            curl -fL -o /tmp/KDK.dmg "$URL"
+            hdiutil attach -readonly -nobrowse -mountpoint /tmp/kdk-mnt /tmp/KDK.dmg
+            pkgutil --expand-full /tmp/kdk-mnt/KernelDebugKit.pkg /tmp/kdk-pkg
+            hdiutil detach /tmp/kdk-mnt -quiet
+            KDK_CC="$(find /tmp/kdk-pkg -name 'libcc_kext.a' | head -n 1)"
+            cp "$KDK_CC" "$KSDK/usr/local/lib/kernel/libcc_kext.a"
+          fi
 
-          python3 - "$CM_BUILD_DIR/slpid-gm1925" <<'PY'
-          import pathlib, struct, sys
-          data = pathlib.Path(sys.argv[1]).read_bytes()
-          magic, cpu, sub = struct.unpack_from("<III", data[:12])
-          st = sub & 0xff
-          print(f"[OK] slpid-gm1925: magic={magic:#x} cpu={cpu:#x} subtype={st} size={len(data)}")
-          assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0, "slpid-gm1925 is not plain arm64!"
+          KDK_FH="$(find /tmp/kdk-pkg /Library/Developer/KDKs 2>/dev/null -name 'libfirehose_kernel.a' | head -n 1 || true)"
+          if [ -n "$KDK_FH" ] && lipo -info "$KDK_FH" 2>/dev/null | grep -qw arm64; then
+            cp "$KDK_FH" "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
+          else
+            git clone --depth 1 https://github.com/apple-oss-distributions/libdispatch.git /tmp/libdispatch
+            python3 -c 'import pathlib,sys; k,x,s=sys.argv[1:4]; e=f" {k}/usr/local/include/firehose {k}/usr/local/include/os {k}/System/Library/Frameworks/Kernel.framework/PrivateHeaders/firehose {k}/System/Library/Frameworks/Kernel.framework/PrivateHeaders {k}/System/Library/Frameworks/Kernel.framework/Headers {k}/usr/local/include/kernel {k}/usr/local/include {k}/System/Library/Frameworks/System.framework/PrivateHeaders {k}/usr/include {x}/EXTERNAL_HEADERS {s}/usr/include"; p=pathlib.Path("/tmp/libdispatch/xcodeconfig/libfirehose_kernel.xcconfig"); t=p.read_text().replace("$(SDKROOT)",k); ls=[l+e if l.lstrip().startswith("HEADER_SEARCH_PATHS") else l for l in t.splitlines()]; ls.append("HEADER_SEARCH_PATHS = $(inherited)"+e) if not any(l.lstrip().startswith("HEADER_SEARCH_PATHS") for l in ls) else None; p.write_text("\n".join(ls)+"\n")' "$KSDK" "$CM_BUILD_DIR/xnu" "$SDK_IOS"
+            (cd /tmp/libdispatch && xcodebuild install -sdk "$SDK_IOS" \
+              ARCHS=arm64 VALID_ARCHS=arm64 -target libfirehose_kernel \
+              PRODUCT_NAME=firehose_kernel DSTROOT=/tmp/fh-dst)
+            ditto /tmp/fh-dst/usr/local "$KSDK/usr/local"
+          fi
+          ls -la "$KSDK/usr/local/lib/kernel"
+
+      - name: Compile & Verify XNU relish142 (DEVELOPMENT_ARM64_SWEET, plain arm64, CPU insn check)
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/xnu"
+          SDK_IOS="$(xcrun --sdk iphoneos --show-sdk-path)"
+          KSDK="$PWD/BUILD/sdk-ios26"
+          OBJ="$PWD/BUILD/obj-ios27"
+          export XNU_AVAILABILITY_PL="$KSDK/usr/local/libexec/availability.py"
+          make -j"$(sysctl -n hw.ncpu)" MAKEJOBS="-j$(sysctl -n hw.ncpu)" \
+            SDKROOT="$SDK_IOS" KERNEL_SDKROOT="$KSDK" \
+            OBJROOT="$OBJ" SYMROOT="$OBJ" \
+            KERNEL_CONFIGS=DEVELOPMENT ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
+            BUILD_WERROR=0 BUILD_LTO=0 BUILD_DSYM=0 DO_CTFMERGE=0 \
+            MEMORY_SIZE=34359738368 \
+            SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=8 \
+            RC_DARWIN_KERNEL_VERSION=25.5.0 \
+            2>&1 | tee "$PWD/BUILD/xnu-relish142-build.log"
+
+          K="$OBJ/DEVELOPMENT_ARM64_SWEET/mach.development.sweet"
+          python3 - "$K" <<'PY'
+          import struct, sys
+          magic, cputype, cpusub = struct.unpack_from('<III', open(sys.argv[1], 'rb').read(12))
+          sub = cpusub & 0xff
+          print(f'kernel cputype={cputype:#x} cpusubtype={sub} ({"arm64e" if sub == 2 else "arm64"})')
+          sys.exit(1 if sub == 2 else 0)
           PY
-          shasum -a 256 "$CM_BUILD_DIR/slpid-gm1925"
+          if [ -f "$K.unstripped" ]; then
+            sh "$CM_BUILD_DIR/ProjectRelish/scripts/check-cpu-insns.sh" "$K.unstripped"
+          else
+            sh "$CM_BUILD_DIR/ProjectRelish/scripts/check-cpu-insns.sh" "$K"
+          fi
+          shasum -a 256 "$K"
+          ls -lh "$K"
     artifacts:
-      - slpid-gm1925
+      - xnu/BUILD/obj-ios27/DEVELOPMENT_ARM64_SWEET/mach.development.sweet
+      - xnu/BUILD/xnu-relish142-build.log
+
+  build-userland-20270102:
+    name: "2. Build Relish Userland + TouchID + Recovery Bundle (2027-01-01)"
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: latest
+    scripts:
+      - name: Checkout ProjectRelish, relish-userland, relish-shim (testing) & Build Bundle
+        script: |
+          set -euo pipefail
+          TOP="$CM_BUILD_DIR/relish-top"
+          mkdir -p "$TOP"
+          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$TOP/ProjectRelish"
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$TOP/relish-userland"
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$TOP/relish-shim"
+
+          for r in ProjectRelish relish-userland relish-shim; do
+            echo "=== $r HEAD ==="
+            git -C "$TOP/$r" log -n 2 --oneline
+          done
+
+          OUT="$CM_BUILD_DIR/bundle-20270102"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall"
+          U="$TOP/relish-userland/ios"
+          S="$TOP/ProjectRelish/scripts/ios"
+
+          echo "=== 1/7 Building Relish Recovery RAM disk (recovery.bin) ==="
+          python3 "$TOP/relish-userland/recovery/mkrecovery.py" "$OUT/recovery.bin"
+
+          echo "=== 2/7 Building Relish.app + relish-storaged + relish-settingsd + core helpers ==="
+          bash "$S/app-install.sh" --build "$OUT"
+
+          echo "=== 3/7 Building PAC-lowered arm64e dylibs (sbkeep, relish-prefs, relish-touchid) ==="
+          bash "$S/sbkeep-install.sh" --build "$OUT"
+          bash "$S/prefs-install.sh" --build "$OUT"
+          bash "$S/touchid-install.sh" --build "$OUT"
+
+          echo "=== 4/7 Building fingerprint daemons (relish-fpd, tzprobe) ==="
+          $CC -Wextra -o "$OUT/relish-fpd" \
+            "$U/fp/relish-fpd.c" "$U/fp/elf.c" "$U/fp/bionic.c" "$U/fp/bionic.S" \
+            "$U/fp/qsee.c" "$U/fp/sensor.c" "$U/fp/tz.c" "$U/fp/gk.c" \
+            "$U/fp/touch.c" "$U/fp/rpmb.c" "$U/fp/serve.c"
+          codesign -f -s - -i org.relish.fpd --entitlements "$U/fp/relish-fpd.plist" "$OUT/relish-fpd"
+
+          $CC -Wextra -o "$OUT/tzprobe" "$U/fp/tzprobe.c" "$U/fp/tz.c"
+          codesign -f -s - "$OUT/tzprobe"
+
+          echo "=== 5/7 Building perfstate (Battery Health) & relish-osupdate ==="
+          $CC -o "$OUT/perfstate" "$U/jb/perfstate.c" -framework CoreFoundation
+          codesign -f -s - --entitlements "$U/jb/perfstate-ents.plist" "$OUT/perfstate"
+          cp "$U/jb/sweet-mgfix.sh" "$OUT/sweet-mgfix.sh"
+
+          $CC -Wextra -o "$OUT/relish-osupdate" "$U/osupdate/relish-osupdate.c"
+          codesign -f -s - "$OUT/relish-osupdate"
+
+          echo "=== 6/7 Building slpid (upstream fus_steady + dark-pocket raise.h) ==="
+          (cd "$U" && $CC -Wextra -Wno-unused-parameter -DSLPI -Iwland -o "$OUT/slpid" \
+            adsp/adspd.c adsp/edge.c wland/smem.c wland/qmi.c wland/pmem.c)
+          codesign -f -s - "$OUT/slpid"
+
+          echo "=== 7/7 Verifying Mach-O architectures, PAC lowering, and Recovery magic ==="
+          python3 - "$OUT" <<'PY'
+          import pathlib, struct, sys
+          out = pathlib.Path(sys.argv[1])
+
+          rec = (out / "recovery.bin").read_bytes()
+          assert rec[:8] == b"SWRECOV1", f"Bad recovery magic: {rec[:8]!r}"
+          print(f"[OK] recovery.bin: SWRECOV1, {len(rec)} bytes")
+
+          arm64_bins = [
+              "Relish.app/Relish",
+              "relish-storaged", "relish-settingsd", "relish-ipa", "relish-clean",
+              "relish-update", "relish-tweaks", "lsreg", "mgq", "panelbright",
+              "libsweet-tweaks.dylib", "relish-fpd", "tzprobe", "perfstate",
+              "relish-osupdate", "slpid",
+          ]
+          for rel in arm64_bins:
+              p = out / rel
+              assert p.is_file(), f"Missing {rel}"
+              data = p.read_bytes()
+              magic, cpu, sub = struct.unpack_from("<III", data[:12])
+              st = sub & 0xff
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0, f"Bad arm64 Mach-O {rel}: sub={st}"
+              print(f"[OK] {rel}: arm64, {len(data)} bytes")
+
+          arm64e_dylibs = ["sbkeep.dylib", "relish-prefs.dylib", "relish-touchid.dylib"]
+          for rel in arm64e_dylibs:
+              p = out / rel
+              assert p.is_file(), f"Missing {rel}"
+              data = p.read_bytes()
+              magic, cpu, sub = struct.unpack_from("<III", data[:12])
+              st = sub & 0xff
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 2, f"Expected arm64e Mach-O {rel}: sub={st}"
+              print(f"[OK] {rel}: arm64e (PAC-lowered), {len(data)} bytes")
+          PY
+
+          COPYFILE_DISABLE=1 tar -C "$OUT" -czf "$CM_BUILD_DIR/relish-userland-20270102.tar.gz" .
+          shasum -a 256 "$CM_BUILD_DIR/relish-userland-20270102.tar.gz"
+          ls -lh "$CM_BUILD_DIR/relish-userland-20270102.tar.gz"
+    artifacts:
+      - relish-userland-20270102.tar.gz
