@@ -1,222 +1,154 @@
 workflows:
-  build-xnu-relish142:
-    name: "1. Build XNU Kernel 2027-01-01 (relish142: FP/TouchID/PowerOff/Recovery/Alpha)"
+  build-gm1925-fp:
+    name: "Build GM1925 Fingerprint Helper (relish-fpd + tzprobe)"
     instance_type: mac_mini_m2
-    max_build_duration: 120
+    max_build_duration: 15
     environment:
       xcode: latest
     scripts:
-      - name: Checkout relish-xnu-sm8150 (main) & ProjectRelish (testing)
+      - name: Checkout relish-userland (testing), apply GM1925 FP patch, and build
         script: |
           set -euo pipefail
-          git clone --depth 1 --branch main https://github.com/project-relish/relish-xnu-sm8150.git "$CM_BUILD_DIR/xnu"
-          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$CM_BUILD_DIR/ProjectRelish"
-          cd "$CM_BUILD_DIR/xnu"
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk macosx --show-sdk-path
-          sysctl -n hw.ncpu
-          echo "relish-xnu-sm8150 (main) HEAD: $(git rev-parse HEAD)"
-          git log -n 3 --oneline
+          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$CM_BUILD_DIR/relish-userland"
+          cd "$CM_BUILD_DIR/relish-userland"
+          git log -n 2 --oneline
 
-      - name: Build bootstrap KERNEL_SDK
-        script: |
-          set -euo pipefail
-          cd "$CM_BUILD_DIR/xnu"
-          SDK_IOS="$(xcrun --sdk iphoneos --show-sdk-path)"
-          KSDK="$PWD/BUILD/sdk-ios26"
-          mkdir -p "$KSDK/usr/local/lib/kernel" "$KSDK/usr/local/include" "$KSDK/usr/local/libexec"
+          python3 - "$PWD/ios/fp" <<'PYEOF'
+          import pathlib, sys
 
-          cat > "$KSDK/usr/local/libexec/availability.py" <<'PYEOF'
-          #!/usr/bin/env python3
-          import pathlib, re, subprocess, sys
-          if len(sys.argv) != 2 or sys.argv[1] not in ("--macosx", "--ios"):
-              raise SystemExit("usage: availability.py --macosx|--ios")
-          sdk, prefix = ("macosx", "__MAC_") if sys.argv[1] == "--macosx" else ("iphoneos", "__IPHONE_")
-          sdk_root = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
-          header = pathlib.Path(sdk_root) / "usr/include/AvailabilityVersions.h"
-          pattern = re.compile(r"^#define " + re.escape(prefix) + r"(\d+)_(\d+)(?:_(\d+))?\s")
-          versions = [".".join(p for p in m.groups() if p is not None)
-                      for line in header.read_text().splitlines()
-                      if (m := pattern.match(line))]
-          print(" ".join(versions))
+          fp = pathlib.Path(sys.argv[1])
+
+          # 1. tz.c: fall back to SM8150 qseecom_region (0x9e400000, 20 MiB no-map) when PMEM_ALLOC
+          # fails for 7.91 MiB gfp9508 on 6 GB unified RAM, writing 4-byte aligned chunks via /dev/pmem.
+          tz_p = fp / "tz.c"
+          tz_s = tz_p.read_text(encoding="utf-8")
+          old_tz = """\tuint64_t pa = tz_alloc((all + 0xfff) & ~0xfffull), at = pa;
+          \tif (!pa)
+          \t\treturn errno = ENOMEM, -1;
+          \tstatic char buf[1 << 18];
+          \tfor (int i = -1; i < parts - 1; i++) {
+          \t\tsnprintf(p, sizeof(p), i < 0 ? "%s/%s.mdt" : "%s/%s.b%02d", dir, name, i);
+          \t\tconst int f = open(p, O_RDONLY);
+          \t\tssize_t n = f < 0 ? -1 : 0;
+          \t\twhile (f >= 0 && (n = read(f, buf, sizeof(buf))) > 0) {
+          \t\t\tif (at + (uint64_t)n > pa + all || tz_put(at, buf, (size_t)n)) {
+          \t\t\t\tn = -1;
+          \t\t\t\tbreak;
+          \t\t\t}
+          \t\t\tat += (uint64_t)n;
+          \t\t}
+          \t\tif (f >= 0)
+          \t\t\tclose(f);
+          \t\tif (n < 0)
+          \t\t\treturn tz_free(pa), -1;
+          \t}
+          \tif (at != pa + all)
+          \t\treturn tz_free(pa), errno = EIO, -1;
+          \tprintf("  %d files, %llu bytes, at 0x%llx\\n", parts, (unsigned long long)all, (unsigned long long)pa);
+          \tfflush(stdout);
+          \tconst uint64_t v[3] = { mdt, all, pa };
+          \tconst int e = call(CALL(50, 1, 1), ARGS(3u, VAL, VAL, VAL, 0, 0), v, 3, a);
+          \ttz_free(pa);\t\t\t/* QSEE has copied it into its own memory */
+          \treturn e;"""
+
+          new_tz = """\tconst uint64_t padded = (all + 0xfffULL) & ~0xfffULL;
+          \tuint8_t *img = calloc(1, (size_t)padded);
+          \tif (!img)
+          \t\treturn errno = ENOMEM, -1;
+          \tuint64_t at = 0;
+          \tfor (int i = -1; i < parts - 1; i++) {
+          \t\tsnprintf(p, sizeof(p), i < 0 ? "%s/%s.mdt" : "%s/%s.b%02d", dir, name, i);
+          \t\tconst int f = open(p, O_RDONLY);
+          \t\tssize_t n = f < 0 ? -1 : 0;
+          \t\twhile (f >= 0 && (n = read(f, img + at, (size_t)(all - at))) > 0)
+          \t\t\tat += (uint64_t)n;
+          \t\tif (f >= 0)
+          \t\t\tclose(f);
+          \t\tif (n < 0)
+          \t\t\treturn free(img), -1;
+          \t}
+          \tif (at != all)
+          \t\treturn free(img), errno = EIO, -1;
+          \tint fallback = 0;
+          \tuint64_t pa = tz_alloc(padded);
+          \tif (!pa && padded <= 0x1400000ULL) {
+          \t\t/* GM1925/7 Pro: 7.91 MiB gfp9508 exceeds fragmented kmem_alloc_contig; use DT qseecom_region */
+          \t\tpa = 0x9e400000ULL;
+          \t\tfallback = 1;
+          \t}
+          \tif (!pa)
+          \t\treturn free(img), errno = ENOMEM, -1;
+          \tconst uint64_t wlen = (all + 3ULL) & ~3ULL;
+          \tfor (uint64_t off = 0; off < wlen; ) {
+          \t\tsize_t chunk = (wlen - off) > (1u << 18) ? (1u << 18) : (size_t)(wlen - off);
+          \t\tif (tz_put(pa + off, img + off, chunk)) {
+          \t\t\tif (!fallback)
+          \t\t\t\ttz_free(pa);
+          \t\t\treturn free(img), -1;
+          \t\t}
+          \t\toff += chunk;
+          \t}
+          \tfree(img);
+          \tprintf("  %d files, %llu bytes, at 0x%llx%s\\n", parts, (unsigned long long)all, (unsigned long long)pa,
+          \t       fallback ? " (qseecom_region)" : "");
+          \tfflush(stdout);
+          \tconst uint64_t v[3] = { mdt, all, pa };
+          \tconst int e = call(CALL(50, 1, 1), ARGS(3u, VAL, VAL, VAL, 0, 0), v, 3, a);
+          \tif (!fallback)
+          \t\ttz_free(pa);\t\t/* QSEE has copied it into its own memory */
+          \treturn e;"""
+
+          assert old_tz in tz_s, "tz.c: tz_load block not found"
+          tz_p.write_text(tz_s.replace(old_tz, new_tz, 1), encoding="utf-8", newline="\n")
+          print("[OK] patched tz.c")
+
+          # 2. bionic.c: stub sched_setaffinity for OOS10/11 libgf_ud_hal.so
+          bio_p = fp / "bionic.c"
+          bio_s = bio_p.read_text(encoding="utf-8")
+          old_bio = '\tT("atrace_get_enabled_tags", b_zero),'
+          new_bio = '\tT("sched_setaffinity", b_zero), T("atrace_get_enabled_tags", b_zero),'
+          assert old_bio in bio_s, "bionic.c: atrace_get_enabled_tags line not found"
+          bio_p.write_text(bio_s.replace(old_bio, new_bio, 1), encoding="utf-8", newline="\n")
+          print("[OK] patched bionic.c")
+
+          # 3. relish-fpd.c: allow unused Android HIDL wrapper symbols in OOS10/11 libgf_ud_hal.so
+          fpd_p = fp / "relish-fpd.c"
+          fpd_s = fpd_p.read_text(encoding="utf-8")
+          old_fpd = '\tstage = "the library";\n\tstruct elf *e = elf_open(hal, host_lookup);'
+          new_fpd = '\tstage = "the library";\n\telf_partly = 1;\n\tstruct elf *e = elf_open(hal, host_lookup);\n\telf_partly = 0;'
+          assert old_fpd in fpd_s, "relish-fpd.c: elf_open(hal) block not found"
+          fpd_p.write_text(fpd_s.replace(old_fpd, new_fpd, 1), encoding="utf-8", newline="\n")
+          print("[OK] patched relish-fpd.c")
           PYEOF
-          chmod +x "$KSDK/usr/local/libexec/availability.py"
 
-          export XNU_AVAILABILITY_PL="$KSDK/usr/local/libexec/availability.py"
-          make -j"$(sysctl -n hw.ncpu)" SDKROOT="$SDK_IOS" ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
-            DSTROOT="$KSDK" OBJROOT="$PWD/BUILD/obj-hdrs" SYMROOT="$PWD/BUILD/obj-hdrs" \
-            RC_DARWIN_KERNEL_VERSION=25.5.0 \
-            installhdrs
-
-          CC_KEXT="$(find /Applications/Xcode*.app -name 'libclang_rt.cc_kext.a' -o -name 'libcc_kext.a' 2>/dev/null | head -n 1 || true)"
-          if [ -n "$CC_KEXT" ]; then
-            echo "Using Xcode compiler-rt kext archive: $CC_KEXT"
-            lipo -info "$CC_KEXT" || true
-            cp "$CC_KEXT" "$KSDK/usr/local/lib/kernel/libcc_kext.a"
-          else
-            echo "Fetching KDK from dortania/KdkSupportPkg for libcc_kext.a..."
-            URL="$(curl -fsSL https://raw.githubusercontent.com/dortania/KdkSupportPkg/gh-pages/manifest.json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["url"])')"
-            curl -fL -o /tmp/KDK.dmg "$URL"
-            hdiutil attach -readonly -nobrowse -mountpoint /tmp/kdk-mnt /tmp/KDK.dmg
-            pkgutil --expand-full /tmp/kdk-mnt/KernelDebugKit.pkg /tmp/kdk-pkg
-            hdiutil detach /tmp/kdk-mnt -quiet
-            KDK_CC="$(find /tmp/kdk-pkg -name 'libcc_kext.a' | head -n 1)"
-            cp "$KDK_CC" "$KSDK/usr/local/lib/kernel/libcc_kext.a"
-          fi
-
-          KDK_FH="$(find /tmp/kdk-pkg /Library/Developer/KDKs 2>/dev/null -name 'libfirehose_kernel.a' | head -n 1 || true)"
-          if [ -n "$KDK_FH" ] && lipo -info "$KDK_FH" 2>/dev/null | grep -qw arm64; then
-            cp "$KDK_FH" "$KSDK/usr/local/lib/kernel/libfirehose_kernel.a"
-          else
-            git clone --depth 1 https://github.com/apple-oss-distributions/libdispatch.git /tmp/libdispatch
-            python3 -c 'import pathlib,sys; k,x,s=sys.argv[1:4]; e=f" {k}/usr/local/include/firehose {k}/usr/local/include/os {k}/System/Library/Frameworks/Kernel.framework/PrivateHeaders/firehose {k}/System/Library/Frameworks/Kernel.framework/PrivateHeaders {k}/System/Library/Frameworks/Kernel.framework/Headers {k}/usr/local/include/kernel {k}/usr/local/include {k}/System/Library/Frameworks/System.framework/PrivateHeaders {k}/usr/include {x}/EXTERNAL_HEADERS {s}/usr/include"; p=pathlib.Path("/tmp/libdispatch/xcodeconfig/libfirehose_kernel.xcconfig"); t=p.read_text().replace("$(SDKROOT)",k); ls=[l+e if l.lstrip().startswith("HEADER_SEARCH_PATHS") else l for l in t.splitlines()]; ls.append("HEADER_SEARCH_PATHS = $(inherited)"+e) if not any(l.lstrip().startswith("HEADER_SEARCH_PATHS") for l in ls) else None; p.write_text("\n".join(ls)+"\n")' "$KSDK" "$CM_BUILD_DIR/xnu" "$SDK_IOS"
-            (cd /tmp/libdispatch && xcodebuild install -sdk "$SDK_IOS" \
-              ARCHS=arm64 VALID_ARCHS=arm64 -target libfirehose_kernel \
-              PRODUCT_NAME=firehose_kernel DSTROOT=/tmp/fh-dst)
-            ditto /tmp/fh-dst/usr/local "$KSDK/usr/local"
-          fi
-          ls -la "$KSDK/usr/local/lib/kernel"
-
-      - name: Compile & Verify XNU relish142 (DEVELOPMENT_ARM64_SWEET, plain arm64, CPU insn check)
-        script: |
-          set -euo pipefail
-          cd "$CM_BUILD_DIR/xnu"
-          SDK_IOS="$(xcrun --sdk iphoneos --show-sdk-path)"
-          KSDK="$PWD/BUILD/sdk-ios26"
-          OBJ="$PWD/BUILD/obj-ios27"
-          export XNU_AVAILABILITY_PL="$KSDK/usr/local/libexec/availability.py"
-          make -j"$(sysctl -n hw.ncpu)" MAKEJOBS="-j$(sysctl -n hw.ncpu)" \
-            SDKROOT="$SDK_IOS" KERNEL_SDKROOT="$KSDK" \
-            OBJROOT="$OBJ" SYMROOT="$OBJ" \
-            KERNEL_CONFIGS=DEVELOPMENT ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=SWEET \
-            BUILD_WERROR=0 BUILD_LTO=0 BUILD_DSYM=0 DO_CTFMERGE=0 \
-            MEMORY_SIZE=34359738368 \
-            SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=8 \
-            RC_DARWIN_KERNEL_VERSION=25.5.0 \
-            2>&1 | tee "$PWD/BUILD/xnu-relish142-build.log"
-
-          K="$OBJ/DEVELOPMENT_ARM64_SWEET/mach.development.sweet"
-          python3 - "$K" <<'PY'
-          import struct, sys
-          magic, cputype, cpusub = struct.unpack_from('<III', open(sys.argv[1], 'rb').read(12))
-          sub = cpusub & 0xff
-          print(f'kernel cputype={cputype:#x} cpusubtype={sub} ({"arm64e" if sub == 2 else "arm64"})')
-          sys.exit(1 if sub == 2 else 0)
-          PY
-          if [ -f "$K.unstripped" ]; then
-            sh "$CM_BUILD_DIR/ProjectRelish/scripts/check-cpu-insns.sh" "$K.unstripped"
-          else
-            sh "$CM_BUILD_DIR/ProjectRelish/scripts/check-cpu-insns.sh" "$K"
-          fi
-          shasum -a 256 "$K"
-          ls -lh "$K"
-    artifacts:
-      - xnu/BUILD/obj-ios27/DEVELOPMENT_ARM64_SWEET/mach.development.sweet
-      - xnu/BUILD/xnu-relish142-build.log
-
-  build-userland-20270102:
-    name: "2. Build Relish Userland + TouchID + Recovery Bundle (2027-01-01)"
-    instance_type: mac_mini_m2
-    max_build_duration: 25
-    environment:
-      xcode: latest
-    scripts:
-      - name: Checkout ProjectRelish, relish-userland, relish-shim (testing) & Build Bundle
-        script: |
-          set -euo pipefail
-          TOP="$CM_BUILD_DIR/relish-top"
-          mkdir -p "$TOP"
-          git clone --depth 1 --branch testing https://github.com/project-relish/ProjectRelish.git "$TOP/ProjectRelish"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-userland.git "$TOP/relish-userland"
-          git clone --depth 1 --branch testing https://github.com/project-relish/relish-shim.git "$TOP/relish-shim"
-
-          for r in ProjectRelish relish-userland relish-shim; do
-            echo "=== $r HEAD ==="
-            git -C "$TOP/$r" log -n 2 --oneline
-          done
-
-          OUT="$CM_BUILD_DIR/bundle-20270102"
-          rm -rf "$OUT"
-          mkdir -p "$OUT"
+          git diff --stat
 
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          CC="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall"
-          U="$TOP/relish-userland/ios"
-          S="$TOP/ProjectRelish/scripts/ios"
+          CC="xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -isysroot $SDK -O2 -Wall -Wextra"
+          U="$PWD/ios/fp"
 
-          echo "=== 1/7 Building Relish Recovery RAM disk (recovery.bin) ==="
-          python3 "$TOP/relish-userland/recovery/mkrecovery.py" "$OUT/recovery.bin"
+          echo "=== Building relish-fpd-gm1925 ==="
+          $CC -o "$CM_BUILD_DIR/relish-fpd-gm1925" \
+            "$U/relish-fpd.c" "$U/elf.c" "$U/bionic.c" "$U/bionic.S" \
+            "$U/qsee.c" "$U/sensor.c" "$U/tz.c" "$U/gk.c" \
+            "$U/touch.c" "$U/rpmb.c" "$U/serve.c"
+          codesign -f -s - -i org.relish.fpd --entitlements "$U/relish-fpd.plist" "$CM_BUILD_DIR/relish-fpd-gm1925"
 
-          echo "=== 2/7 Building Relish.app + relish-storaged + relish-settingsd + core helpers ==="
-          bash "$S/app-install.sh" --build "$OUT"
+          echo "=== Building tzprobe-gm1925 ==="
+          $CC -o "$CM_BUILD_DIR/tzprobe-gm1925" "$U/tzprobe.c" "$U/tz.c"
+          codesign -f -s - "$CM_BUILD_DIR/tzprobe-gm1925"
 
-          echo "=== 3/7 Building PAC-lowered arm64e dylibs (sbkeep, relish-prefs, relish-touchid) ==="
-          bash "$S/sbkeep-install.sh" --build "$OUT"
-          bash "$S/prefs-install.sh" --build "$OUT"
-          bash "$S/touchid-install.sh" --build "$OUT"
-
-          echo "=== 4/7 Building fingerprint daemons (relish-fpd, tzprobe) ==="
-          $CC -Wextra -o "$OUT/relish-fpd" \
-            "$U/fp/relish-fpd.c" "$U/fp/elf.c" "$U/fp/bionic.c" "$U/fp/bionic.S" \
-            "$U/fp/qsee.c" "$U/fp/sensor.c" "$U/fp/tz.c" "$U/fp/gk.c" \
-            "$U/fp/touch.c" "$U/fp/rpmb.c" "$U/fp/serve.c"
-          codesign -f -s - -i org.relish.fpd --entitlements "$U/fp/relish-fpd.plist" "$OUT/relish-fpd"
-
-          $CC -Wextra -o "$OUT/tzprobe" "$U/fp/tzprobe.c" "$U/fp/tz.c"
-          codesign -f -s - "$OUT/tzprobe"
-
-          echo "=== 5/7 Building perfstate (Battery Health) & relish-osupdate ==="
-          $CC -o "$OUT/perfstate" "$U/jb/perfstate.c" -framework CoreFoundation
-          codesign -f -s - --entitlements "$U/jb/perfstate-ents.plist" "$OUT/perfstate"
-          cp "$U/jb/sweet-mgfix.sh" "$OUT/sweet-mgfix.sh"
-
-          $CC -Wextra -o "$OUT/relish-osupdate" "$U/osupdate/relish-osupdate.c"
-          codesign -f -s - "$OUT/relish-osupdate"
-
-          echo "=== 6/7 Building slpid (upstream fus_steady + dark-pocket raise.h) ==="
-          (cd "$U" && $CC -Wextra -Wno-unused-parameter -DSLPI -Iwland -o "$OUT/slpid" \
-            adsp/adspd.c adsp/edge.c wland/smem.c wland/qmi.c wland/pmem.c)
-          codesign -f -s - "$OUT/slpid"
-
-          echo "=== 7/7 Verifying Mach-O architectures, PAC lowering, and Recovery magic ==="
-          python3 - "$OUT" <<'PY'
+          python3 - "$CM_BUILD_DIR/relish-fpd-gm1925" "$CM_BUILD_DIR/tzprobe-gm1925" <<'PY'
           import pathlib, struct, sys
-          out = pathlib.Path(sys.argv[1])
-
-          rec = (out / "recovery.bin").read_bytes()
-          assert rec[:8] == b"SWRECOV1", f"Bad recovery magic: {rec[:8]!r}"
-          print(f"[OK] recovery.bin: SWRECOV1, {len(rec)} bytes")
-
-          arm64_bins = [
-              "Relish.app/Relish",
-              "relish-storaged", "relish-settingsd", "relish-ipa", "relish-clean",
-              "relish-update", "relish-tweaks", "lsreg", "mgq", "panelbright",
-              "libsweet-tweaks.dylib", "relish-fpd", "tzprobe", "perfstate",
-              "relish-osupdate", "slpid",
-          ]
-          for rel in arm64_bins:
-              p = out / rel
-              assert p.is_file(), f"Missing {rel}"
-              data = p.read_bytes()
-              magic, cpu, sub = struct.unpack_from("<III", data[:12])
+          for p in sys.argv[1:]:
+              b = pathlib.Path(p).read_bytes()
+              magic, cpu, sub = struct.unpack_from("<III", b[:12])
               st = sub & 0xff
-              assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0, f"Bad arm64 Mach-O {rel}: sub={st}"
-              print(f"[OK] {rel}: arm64, {len(data)} bytes")
-
-          arm64e_dylibs = ["sbkeep.dylib", "relish-prefs.dylib", "relish-touchid.dylib"]
-          for rel in arm64e_dylibs:
-              p = out / rel
-              assert p.is_file(), f"Missing {rel}"
-              data = p.read_bytes()
-              magic, cpu, sub = struct.unpack_from("<III", data[:12])
-              st = sub & 0xff
-              assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 2, f"Expected arm64e Mach-O {rel}: sub={st}"
-              print(f"[OK] {rel}: arm64e (PAC-lowered), {len(data)} bytes")
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and st == 0, f"Bad Mach-O {p}: sub={st}"
+              assert b"qseecom_region" in b, f"Missing patch marker in {p}"
+              print(f"[OK] {p}: arm64, {len(b)} bytes")
           PY
-
-          COPYFILE_DISABLE=1 tar -C "$OUT" -czf "$CM_BUILD_DIR/relish-userland-20270102.tar.gz" .
-          shasum -a 256 "$CM_BUILD_DIR/relish-userland-20270102.tar.gz"
-          ls -lh "$CM_BUILD_DIR/relish-userland-20270102.tar.gz"
+          shasum -a 256 "$CM_BUILD_DIR/relish-fpd-gm1925" "$CM_BUILD_DIR/tzprobe-gm1925"
     artifacts:
-      - relish-userland-20270102.tar.gz
+      - relish-fpd-gm1925
+      - tzprobe-gm1925
